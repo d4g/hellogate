@@ -1,0 +1,36 @@
+[project]
+name = "hellogate"
+version = "0.1.0"
+description = "Gate secrets behind Windows Hello: unseal a 1Password service account token per use and hand only the resolved secrets to a program."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "dag" }]
+# onepassword-sdk 0.4.1 ships Windows wheels for CPython 3.9-3.13; tomllib needs 3.11.
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "onepassword-sdk>=0.4.1,<0.5",
+    "cryptography>=42",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+hellogate = "hellogate.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

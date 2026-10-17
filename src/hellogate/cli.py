@@ -1,0 +1,189 @@
+"""hellogate command line.
+
+stdout belongs to the payload: the wrapped program's stdio for `exec` (an MCP
+server speaks JSON-RPC on it) and the header JSON for `headers`. Everything
+hellogate itself says goes to stderr.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+from . import __version__, sealed
+from . import config as cfg
+from .core import render_headers, resolve_references, secret_env
+from .errors import HelloCancelled, HellogateError
+
+# Never pass these on to a wrapped program.
+SCRUB_ENV = ("OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_SESSION")
+
+
+def say(msg: str) -> None:
+    print(f"hellogate: {msg}", file=sys.stderr, flush=True)
+
+
+def _backend():
+    from .hello import WindowsHello
+    return WindowsHello()
+
+
+def cmd_enroll(conf: cfg.Config, args) -> int:
+    from .onepassword import vault_titles
+
+    profile = conf.profile(args.profile)
+    backend = _backend()
+    if backend.exists(profile.key_name) and not args.force:
+        raise HellogateError(f"profile {profile.name!r} is already enrolled - use --force to replace it")
+
+    token = bytearray(getpass.getpass("1Password service account token (input hidden): ").strip().encode())
+    try:
+        if not token:
+            raise HellogateError("no token entered")
+        titles = vault_titles(token.decode())
+        say(f"service account can read {len(titles)} vault(s): {', '.join(titles)}")
+        say("check that this is exactly the set you intend this machine's agent to read")
+        backend.create(profile.key_name, f"hellogate: create Windows Hello key for profile "
+                                         f"'{profile.name}'", overwrite=args.force)
+        sealed.write(profile.sealed, sealed.seal(backend, profile.name, profile.key_name, token))
+    finally:
+        token[:] = bytes(len(token))
+    say(f"enrolled {profile.name!r}: key {profile.key_name}, sealed token at {profile.sealed}")
+    return 0
+
+
+def cmd_exec(conf: cfg.Config, args) -> int:
+    target = conf.target(args.target)
+    if not target.command:
+        raise HellogateError(f"target {target.name!r} has no command")
+    exe = shutil.which(target.command[0])
+    if not exe:
+        raise HellogateError(f"{target.command[0]!r} not found on PATH")
+
+    from .caller import StdinRelay, still_there
+    relay = StdinRelay()  # starts reading at once; see caller.py
+    present, why = still_there(target.grace, relay)
+    if not present:
+        say(f"{target.name}: caller went away during the {target.grace}s grace period "
+            f"({why}) - no prompt")
+        return 0
+
+    values = resolve_references(conf, target)
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
+    # Plain (non-secret) values may reference the environment: %USERPROFILE%, $HOME.
+    env.update({k: os.path.expandvars(v) for k, v in target.env.items()})
+    env.update(secret_env(target, values))
+    values.clear()
+
+    # stdout/stderr are inherited; stdin is relayed so the grace check can see EOF.
+    proc = subprocess.Popen([exe, *target.command[1:], *args.args], env=env,
+                            stdin=subprocess.PIPE)
+    env.clear()
+    relay.attach(proc.stdin)
+    from .winjob import bind_to_lifetime
+    if not bind_to_lifetime(int(proc._handle)):
+        say("warning: could not bind the child to hellogate's lifetime; "
+            "it may outlive hellogate if hellogate is killed")
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            continue  # the console delivers Ctrl+C to the child too; wait for it to exit
+
+
+def cmd_headers(conf: cfg.Config, args) -> int:
+    target = conf.target(args.target)
+    if not target.headers:
+        raise HellogateError(f"target {target.name!r} has no headers")
+    values = resolve_references(conf, target)
+    sys.stdout.write(json.dumps(render_headers(target, values)))
+    sys.stdout.flush()
+    values.clear()
+    return 0
+
+
+def cmd_check(conf: cfg.Config, args) -> int:
+    """Validate config and enrolment without any prompt."""
+    backend = _backend()
+    ok = True
+    for p in conf.profiles.values():
+        key = backend.exists(p.key_name)
+        blob = p.sealed.exists()
+        ok &= key and blob
+        say(f"profile {p.name}: key {'ok' if key else 'MISSING'}, "
+            f"sealed {'ok' if blob else 'MISSING'} ({p.sealed})")
+    for t in conf.targets.values():
+        mode = "exec" if t.command else "headers"
+        where = ""
+        if t.command:
+            exe = shutil.which(t.command[0])
+            ok &= exe is not None
+            where = f", command {exe or 'NOT FOUND: ' + t.command[0]}"
+        say(f"target {t.name}: {mode}, profile {t.profile}, {len(t.references())} reference(s){where}")
+    return 0 if ok else 1
+
+
+def cmd_forget(conf: cfg.Config, args) -> int:
+    profile = conf.profile(args.profile)
+    backend = _backend()
+    if backend.exists(profile.key_name):
+        backend.delete(profile.key_name)
+        say(f"deleted Windows Hello key {profile.key_name}")
+    if profile.sealed.exists():
+        profile.sealed.unlink()
+        say(f"deleted {profile.sealed}")
+    say("the service account itself still exists - revoke it in 1Password if it is no longer needed")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hellogate", description=__doc__.splitlines()[0])
+    p.add_argument("--version", action="version", version=f"hellogate {__version__}")
+    p.add_argument("--config", help="config file (default: $HELLOGATE_CONFIG or "
+                                    "%%APPDATA%%\\hellogate\\config.toml)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("enroll", help="seal a service account token under a new Windows Hello key")
+    s.add_argument("profile")
+    s.add_argument("--force", action="store_true", help="replace an existing enrolment")
+    s.set_defaults(fn=cmd_enroll)
+
+    s = sub.add_parser("exec", help="one gesture, then run the target's command with its secrets")
+    s.add_argument("target")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="extra arguments after --")
+    s.set_defaults(fn=cmd_exec)
+
+    s = sub.add_parser("headers", help="one gesture, then print the target's headers as JSON")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_headers)
+
+    s = sub.add_parser("check", help="validate config and enrolment (no prompt)")
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("forget", help="delete a profile's Windows Hello key and sealed token")
+    s.add_argument("profile")
+    s.set_defaults(fn=cmd_forget)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if getattr(args, "args", None) and args.args[0] == "--":
+        args.args = args.args[1:]
+    try:
+        conf = cfg.load(args.config)
+        return args.fn(conf, args)
+    except HelloCancelled as e:
+        say(str(e))
+        return 3
+    except HellogateError as e:
+        say(str(e))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

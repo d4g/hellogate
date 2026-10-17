@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+# never commit sealed blobs or local configs with real references
+*.sealed
+config.local.toml

@@ -1,0 +1,176 @@
+# hellogate
+
+Gate secrets behind **Windows Hello**. hellogate keeps a 1Password **service account
+token** sealed under a Windows Hello key and opens it only for a single start of a
+program, after a fingerprint, face or PIN gesture. The prompt says which program is
+asking. The program receives only the secrets it is configured for, never the service
+account token.
+
+Built for coding agents and MCP servers that need API tokens, where the usual options
+are a plaintext env var, a silent OS keychain, or the 1Password CLI's desktop prompt.
+That last prompt grants the whole account and never says what is being read.
+
+```text
+hellogate exec ha-mcp
+  └─ Windows Hello: "ha-mcp: read Home Assistant token"   ← one gesture
+       └─ unseal service account token (TPM-backed key)
+            └─ 1Password SDK: resolve op://Vault/Item/field
+                 └─ start ha-mcp with HOMEASSISTANT_TOKEN set   (service account token discarded)
+```
+
+## Status
+
+Alpha, Windows 10/11 only. The Windows Hello part follows the NCrypt usage of
+[KeePassWinHello](https://github.com/sirAndros/KeePassWinHello). It was verified on
+Windows 11 from unpackaged CPython 3.13: no MSIX package identity is needed, the custom
+prompt text is shown, and every decrypt asks for a gesture.
+
+## How it works
+
+- **Key**: RSA-2048 in the *Microsoft Passport Key Storage Provider*, the Windows Hello
+  container (TPM-backed where the machine has a TPM). It is created with
+  `NgcCacheType = AUTH_MANDATORY`, and each decrypt sets `PinCacheIsGestureRequired`, so
+  **every unseal needs a fresh gesture**. The `Use Context` property puts the target's
+  `prompt` into the Windows Hello dialog.
+- **Sealed blob** (`%LOCALAPPDATA%\hellogate\<profile>.sealed`): a random AES-256-GCM
+  data key, wrapped with the Hello key's public half, plus the service account token
+  encrypted under it. Profile and key name are bound as associated data. Sealing needs
+  only the public key, so enrolment prompts once, to create the key.
+- **Resolution**: the official [1Password Python SDK](https://github.com/1Password/onepassword-sdk-python)
+  takes the token as an argument. No `op` child process, and no
+  `OP_SERVICE_ACCOUNT_TOKEN` in any environment block.
+- **Hand-over**: `exec` starts the target as a child process with the resolved secrets
+  as environment variables. stdio is inherited, so MCP stdio servers work unchanged.
+  The child is put in a kill-on-close Job Object and dies with hellogate. `headers`
+  prints a JSON object of headers, for Claude Code's `headersHelper`. The library call
+  `hellogate.resolve(target)` returns the secrets to Python code in-process.
+- **No cache.** Every start costs one gesture and one 1Password read.
+- **Only callers that stay get a prompt.** Some clients start a server and drop it again
+  at once. The Claude Code VS Code extension does this on every window load: an extra,
+  channel-less process fills a config cache and closes the server's stdin after about
+  0.4 s. `exec` reads stdin itself from the start, waits `grace` seconds (default 1.5),
+  and quits without a prompt if stdin hit EOF or the parent exited. Otherwise it hands
+  the buffered bytes to the child and relays the rest.
+- **One prompt at a time.** A named mutex serialises prompts across hellogate processes,
+  so several servers starting together ask one after another, each with its own text.
+
+## Threat model — read this before relying on it
+
+**Defended**
+
+- **Disk theft / offline copies.** The sealed blob is useless without the Windows Hello
+  key, which never leaves the Hello container, plus a gesture.
+- **Silent reads by malware running as you.** DPAPI, the Windows Credential Manager and
+  most keychains hand secrets to any process of the same user without asking — compare
+  Bitwarden's CVE-2023-27706. hellogate cannot be opened without a gesture, so malware
+  has to cause a prompt you did not expect.
+- **Over-broad grants.** A service account reads only the vaults it was created for, and
+  each program gets only its configured references.
+
+**Not defended**
+
+- **The prompt text is not proof of origin.** Any process running as you can open the
+  same Hello key and show the same text. Treat a prompt you did not trigger as an attack
+  and cancel it.
+- **Memory of running processes.** After the gesture, the target holds its secrets in
+  plaintext, as it must, and code running as you can read another process's memory.
+  The service account token is zeroed where Python allows (bytearrays), but the `str`
+  copy the SDK needs cannot be wiped and lingers until the memory is reused.
+- **Environment variables** of the child are visible to same-user tools such as Process
+  Explorer, and are inherited by anything the child starts. Prefer an installed
+  executable over a wrapper such as `uvx`, which adds a resolver process. Note that
+  Python tools installed by uv or pip on Windows are themselves a chain (launcher →
+  venv redirector → interpreter), and every link carries the environment.
+- **Parent detection is shallow.** hellogate itself usually runs behind such a launcher,
+  so its direct parent is the launcher rather than the client. The grace check relies
+  mainly on stdin EOF; the parent check is a fallback.
+- **Administrator / SYSTEM compromise** is out of scope.
+
+Keep the service account's vault small: everything in it is what an attacker who wins
+one gesture can read.
+
+## Install
+
+```powershell
+uv tool install hellogate          # or: uvx hellogate ...
+```
+
+From a checkout: `uv tool install --editable .`
+
+## Configure
+
+`--config`, else `$HELLOGATE_CONFIG`, else `%APPDATA%\hellogate\config.toml`. The file
+holds references only, never secret values, so it can live in a repository.
+
+```toml
+[profiles.homelab]                     # one sealed service account token
+# key_name = "hellogate/profile/homelab"  # Windows Hello key, '<domain>/<subdomain>/<name>' (default)
+# sealed   = "homelab.sealed"          # default %LOCALAPPDATA%\hellogate\<profile>.sealed
+
+[targets.ha-mcp]                       # used with: hellogate exec ha-mcp
+profile = "homelab"
+prompt  = "ha-mcp: read Home Assistant token from 1Password"
+command = ["ha-mcp"]
+env     = { HOMEASSISTANT_URL = "http://192.168.1.10:8123", READ_ONLY_MODE = "true" }
+secrets = { HOMEASSISTANT_TOKEN = "op://Agent/Home Assistant/password" }
+# grace = 1.5                          # seconds; skip the prompt if the caller left by then (0 = off)
+# env values (not secrets) expand %VAR% / $VAR, e.g. HA_MCP_CONFIG_DIR = "%USERPROFILE%\\.ha-mcp-write"
+
+[targets.ha-builtin]                   # used with: hellogate headers ha-builtin
+profile = "homelab"
+prompt  = "Home Assistant MCP: read token from 1Password"
+headers = { Authorization = "Bearer {op://Agent/Home Assistant/mcp_token}" }
+```
+
+## Use
+
+```powershell
+hellogate enroll homelab      # paste the service account token; one prompt creates the key
+hellogate check               # validate config and enrolment, no prompt
+hellogate exec ha-mcp         # one prompt, then run the command
+hellogate headers ha-builtin  # one prompt, then print {"Authorization": "Bearer ..."}
+hellogate forget homelab      # delete the key and the sealed token
+```
+
+Claude Code `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "ha-mcp": { "type": "stdio", "command": "hellogate", "args": ["exec", "ha-mcp"] },
+    "home-assistant": {
+      "type": "http",
+      "url": "http://192.168.1.10:8123/api/mcp",
+      "headersHelper": "hellogate headers ha-builtin"
+    }
+  }
+}
+```
+
+hellogate writes its own messages to stderr only. stdout belongs to the wrapped program
+(`exec`) or to the header JSON (`headers`). Exit codes: the child's code for `exec`, `2`
+for configuration and secret errors, `3` when the Hello prompt is cancelled.
+
+## Service account setup
+
+1. In 1Password create a vault that holds **only** what this machine's programs may read.
+   Never put a service account token into it, including this one.
+2. Create a service account (1Password.com → Developer → Directory → Service account)
+   with *Read Items* on that vault only. One per machine makes revocation precise.
+3. Save the token in your private vault, then run `hellogate enroll <profile>`. Enrolment
+   lists the vaults the token can see — check that list.
+
+Revoke a lost machine by deleting its service account in 1Password.
+
+## Development
+
+```powershell
+uv run pytest
+```
+
+The tests replace Windows Hello and 1Password with fakes. They cause no prompts and run
+on any OS.
+
+## License
+
+MIT

@@ -27,6 +27,24 @@ def say(msg: str) -> None:
     print(f"hellogate: {msg}", file=sys.stderr, flush=True)
 
 
+def find_program(name: str) -> str | None:
+    """Resolve a target's command without ever looking in the current directory.
+
+    On Windows shutil.which searches the current directory before PATH, so a
+    planted ha-mcp.cmd in whatever repository the MCP client starts in would be
+    run with the secrets. Only absolute names and absolute PATH entries count.
+    """
+    if os.path.dirname(name):
+        return shutil.which(name) if os.path.isabs(name) else None
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d and os.path.isabs(d):
+            # A name with a directory part is checked there only, PATHEXT applied.
+            exe = shutil.which(os.path.join(d, name))
+            if exe:
+                return exe
+    return None
+
+
 def _backend():
     from .hello import WindowsHello
     return WindowsHello()
@@ -60,9 +78,10 @@ def cmd_exec(conf: cfg.Config, args) -> int:
     target = conf.target(args.target)
     if not target.command:
         raise HellogateError(f"target {target.name!r} has no command")
-    exe = shutil.which(target.command[0])
+    exe = find_program(target.command[0])
     if not exe:
-        raise HellogateError(f"{target.command[0]!r} not found on PATH")
+        raise HellogateError(f"{target.command[0]!r} not found on PATH "
+                             f"(the current directory and relative paths are never searched)")
 
     from .caller import StdinRelay, still_there
     relay = StdinRelay()  # starts reading at once; see caller.py
@@ -120,7 +139,7 @@ def cmd_check(conf: cfg.Config, args) -> int:
         mode = "exec" if t.command else "headers"
         where = ""
         if t.command:
-            exe = shutil.which(t.command[0])
+            exe = find_program(t.command[0])
             ok &= exe is not None
             where = f", command {exe or 'NOT FOUND: ' + t.command[0]}"
         say(f"target {t.name}: {mode}, profile {t.profile}, {len(t.references())} reference(s){where}")

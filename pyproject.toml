@@ -1,6 +1,6 @@
 [project]
 name = "hellogate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Gate secrets behind Windows Hello: unseal a 1Password service account token per use and hand only the resolved secrets to a program."
 readme = "README.md"
 license = "MIT"

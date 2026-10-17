@@ -115,6 +115,8 @@ env     = { HOMEASSISTANT_URL = "http://192.168.1.10:8123", READ_ONLY_MODE = "tr
 secrets = { HOMEASSISTANT_TOKEN = "op://Agent/Home Assistant/password" }
 # grace = 1.5                          # seconds; skip the prompt if the caller left by then (0 = off)
 # env values (not secrets) expand %VAR% / $VAR, e.g. HA_MCP_CONFIG_DIR = "%USERPROFILE%\\.ha-mcp-write"
+# command[0] is a bare name looked up in absolute PATH entries, or an absolute path.
+# The current directory is never searched: a planted ha-mcp.cmd there would get the secrets.
 
 [targets.ha-builtin]                   # used with: hellogate headers ha-builtin
 profile = "homelab"

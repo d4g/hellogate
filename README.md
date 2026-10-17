@@ -91,11 +91,24 @@ one gesture can read.
 
 ## Install
 
+Run it through `uvx`, pinned to an exact version or commit, on a **uv-managed** Python:
+
 ```powershell
-uv tool install hellogate          # or: uvx hellogate ...
+uvx --managed-python --python 3.13 --from "hellogate @ git+https://example.org/you/hellogate@<commit-hash>" hellogate check
 ```
 
-From a checkout: `uv tool install --editable .`
+- **`--managed-python`.** A venv copies packages, not the interpreter: `pyvenv.cfg`
+  points at a base Python whose standard library runs inside hellogate. Without the flag
+  uv takes the first matching `python3.x` on PATH, which may belong to another
+  application that updates or replaces it on its own.
+- **Pin a commit hash.** A tag can be moved; a hash cannot. Never run hellogate from an
+  editable install for real secrets: whoever can edit the checkout, an AI agent
+  included, would change the code that unseals them.
+- **Local repository on Windows:** percent-encode the drive colon,
+  `git+file:///C%3A/path/to/hellogate@<hash>`. uv rejects `C:` followed by `@<hash>`.
+- **`uvx` is fine for hellogate itself**, because it is hellogate's parent and never
+  sees a secret. The wrapped program is hellogate's child and gets the secrets, so
+  install it as a tool and point `command` at its executable.
 
 ## Configure
 
@@ -167,7 +180,7 @@ Revoke a lost machine by deleting its service account in 1Password.
 ## Development
 
 ```powershell
-uv run pytest
+uv run --managed-python --python 3.13 pytest
 ```
 
 The tests replace Windows Hello and 1Password with fakes. They cause no prompts and run

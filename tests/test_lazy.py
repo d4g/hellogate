@@ -1,0 +1,226 @@
+"""Lazy MCP exec against a fake server in a real subprocess; Hello and 1Password are stubs."""
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from hellogate import lazy
+from hellogate.errors import HelloCancelled
+
+FAKE_SERVER = r'''
+import json, os, sys
+ready = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    def reply(result=None, error=None):
+        out = {"jsonrpc": "2.0", "id": mid}
+        out.update({"error": error} if error else {"result": result})
+        sys.stdout.write(json.dumps(out) + "\n"); sys.stdout.flush()
+    if m == "initialize":
+        reply({"protocolVersion": msg["params"]["protocolVersion"],
+               "capabilities": {"tools": {"listChanged": True}},
+               "serverInfo": {"name": "fake", "version": "1"}, "instructions": "be nice"})
+    elif m == "notifications/initialized":
+        ready = True
+    elif not ready:
+        reply(error={"code": -32002, "message": "not initialized"})
+    elif m == "tools/list":
+        reply({"tools": [{"name": os.environ["TOOL"]}]})
+    elif m == "tools/call":
+        reply({"content": [{"type": "text", "text": os.environ["TOKEN"]}]})
+'''
+
+INIT_PARAMS = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}
+
+
+def msg(mid, method, params=None):
+    m = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        m["id"] = mid
+    if params is not None:
+        m["params"] = params
+    return (json.dumps(m) + "\n").encode()
+
+
+class Out:
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue()
+
+    def write(self, data):
+        for line in data.splitlines():
+            self.q.put(json.loads(line))
+
+    def flush(self):
+        pass
+
+    def next(self, timeout=10):
+        return self.q.get(timeout=timeout)
+
+    def empty_for(self, seconds):
+        try:
+            self.q.get(timeout=seconds)
+            return False
+        except queue.Empty:
+            return True
+
+
+class Harness:
+    def __init__(self, tmp_path, cache=None, tool="t1", unlock_errors=(), grace_ok=True):
+        r, w = os.pipe()
+        self.client = os.fdopen(w, "wb", buffering=0)
+        self.out = Out()
+        self.unlocks = 0
+        self.saved = []
+        self.errors = list(unlock_errors)
+        script = tmp_path / "fake_server.py"
+        script.write_text(FAKE_SERVER, encoding="utf-8")
+
+        def unlock():
+            self.unlocks += 1
+            if self.errors:
+                raise self.errors.pop(0)
+            return {**os.environ, "TOKEN": "s3cret", "TOOL": tool}
+
+        def spawn(env):
+            return subprocess.Popen([sys.executable, str(script)], env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        self.proxy = lazy.LazyProxy(os.fdopen(r, "rb"), self.out, cache,
+                                    lambda e: self.saved.append(json.loads(json.dumps(e))),
+                                    unlock, spawn, lambda eof: grace_ok and not eof.wait(0.3))
+        self.rc = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        self.rc = self.proxy.run()
+
+    def send(self, data):
+        self.client.write(data)
+
+    def close(self):
+        self.client.close()
+        self.thread.join(10)
+        return self.rc
+
+
+CACHE = {
+    "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": True}},
+                   "serverInfo": {"name": "fake", "version": "1"}, "instructions": "be nice"},
+    "tools/list": {"tools": [{"name": "t1"}]},
+}
+
+
+def handshake(h):
+    h.send(msg(1, "initialize", INIT_PARAMS))
+    assert h.out.next()["result"]["instructions"] == "be nice"
+    h.send(msg(None, "notifications/initialized"))
+    h.send(msg(2, "tools/list"))
+    assert h.out.next() == {"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "t1"}]}}
+
+
+def test_handshake_from_cache_needs_no_unlock(tmp_path):
+    h = Harness(tmp_path, cache=CACHE)
+    handshake(h)
+    h.send(msg(3, "ping"))
+    assert h.out.next()["result"] == {}
+    assert h.close() == 0
+    assert h.unlocks == 0 and h.proxy.child is None
+
+
+def test_first_tool_call_unlocks_once_and_replays_initialize(tmp_path):
+    h = Harness(tmp_path, cache=CACHE)
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    r = h.out.next()
+    assert r["id"] == 3 and r["result"]["content"][0]["text"] == "s3cret"
+    h.send(msg(4, "tools/call", {"name": "t1"}))
+    assert h.out.next()["id"] == 4
+    assert h.out.empty_for(0.5)  # no stray responses to hellogate's own requests
+    h.close()
+    assert h.unlocks == 1
+
+
+def test_without_cache_initialize_unlocks_and_fills_the_cache(tmp_path):
+    h = Harness(tmp_path, cache=None)
+    h.send(msg(1, "initialize", INIT_PARAMS))
+    assert h.out.next()["result"]["serverInfo"]["name"] == "fake"
+    h.send(msg(None, "notifications/initialized"))
+    h.send(msg(2, "tools/list"))
+    assert h.out.next()["result"] == {"tools": [{"name": "t1"}]}
+    h.close()
+    assert h.unlocks == 1
+    assert set(h.saved[-1]) == {"initialize", "tools/list"}
+
+
+def test_caller_that_leaves_without_cache_gets_no_prompt(tmp_path):
+    h = Harness(tmp_path, cache=None)
+    h.send(msg(1, "initialize", INIT_PARAMS))
+    assert h.close() == 0
+    assert h.unlocks == 0
+
+
+def test_cancelled_gesture_fails_the_call_and_the_next_one_asks_again(tmp_path):
+    h = Harness(tmp_path, cache=CACHE, unlock_errors=[HelloCancelled("Windows Hello prompt cancelled")])
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    err = h.out.next()
+    assert err["id"] == 3 and err["error"]["code"] == lazy.ERR_UNLOCK
+    assert "cancelled" in err["error"]["message"]
+    h.send(msg(4, "tools/call", {"name": "t1"}))
+    assert h.out.next()["result"]["content"][0]["text"] == "s3cret"
+    h.close()
+    assert h.unlocks == 2
+
+
+def test_stale_tool_list_is_refreshed_and_announced(tmp_path):
+    h = Harness(tmp_path, cache=CACHE, tool="t2")
+    handshake(h)  # served t1 from the cache
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    got = [h.out.next(), h.out.next()]
+    assert {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"} in got
+    h.close()
+    assert h.saved[-1]["tools/list"] == {"tools": [{"name": "t2"}]}
+
+
+def test_protocol_version_mismatch_falls_back_to_the_real_server(tmp_path):
+    h = Harness(tmp_path, cache=CACHE)
+    h.send(msg(1, "initialize", {**INIT_PARAMS, "protocolVersion": "2099-01-01"}))
+    assert h.out.next()["result"]["protocolVersion"] == "2099-01-01"
+    h.close()
+    assert h.unlocks == 1
+
+
+def test_cache_round_trip_and_fingerprint(tmp_path):
+    p = tmp_path / "c" / "x.json"
+    fp = lazy.fingerprint([sys.executable, "-m", "x"], {"A": "1"})
+    lazy.save_cache(p, fp, CACHE)
+    assert lazy.load_cache(p, fp) == CACHE
+    assert lazy.load_cache(p, lazy.fingerprint([sys.executable, "-m", "x"], {"A": "2"})) is None
+    p.write_text("not json", encoding="utf-8")
+    assert lazy.load_cache(p, fp) is None
+
+
+@pytest.mark.parametrize("raw,ok", [("true", True), ("false", True), ('"yes"', False)])
+def test_lazy_config_value(write_config, raw, ok):
+    from hellogate import config as cfg
+    from hellogate.errors import ConfigError
+    text = f"""
+[profiles.lab]
+[targets.s]
+profile = "lab"
+prompt = "p"
+command = ["x"]
+secrets = {{ T = "op://V/I/f" }}
+lazy = {raw}
+"""
+    if ok:
+        assert cfg.load(write_config(text)).target("s").lazy is (raw == "true")
+    else:
+        with pytest.raises(ConfigError):
+            cfg.load(write_config(text))

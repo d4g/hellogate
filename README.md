@@ -44,7 +44,21 @@ prompt text is shown, and every decrypt asks for a gesture.
   The child is put in a kill-on-close Job Object and dies with hellogate. `headers`
   prints a JSON object of headers, for Claude Code's `headersHelper`. The library call
   `hellogate.resolve(target)` returns the secrets to Python code in-process.
-- **No cache.** Every start costs one gesture and one 1Password read.
+- **No secret cache.** Every start costs one gesture and one 1Password read.
+- **Lazy MCP servers** (`lazy = true`): an MCP client starts every server when a session
+  opens, but most sessions never call a tool. A lazy target does not start its command
+  then. hellogate answers the MCP handshake itself (`initialize`, `ping`, the first page
+  of `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) from a
+  cache of what the server said about itself last time, and asks for the gesture on the
+  first other message, typically the first tool call. It then starts the server, replays
+  the client's `initialize` to it and passes every line through unchanged. The cache
+  (`%LOCALAPPDATA%\hellogate\cache\<target>.json`) holds capabilities, instructions and
+  tool schemas, never a secret; it is keyed by the command, the executable's size and
+  mtime, and the non-secret `env`. After unlocking, every list served from the cache is
+  re-read from the server; a changed one rewrites the cache and sends the client the
+  matching `list_changed` notification. With no usable cache the first `initialize`
+  unlocks at once and fills it. A cancelled gesture fails that request, and those queued
+  behind it, with a JSON-RPC error; the next request asks again.
 - **Only callers that stay get a prompt.** Some clients start a server and drop it again
   at once. The Claude Code VS Code extension does this on every window load: an extra,
   channel-less process fills a config cache and closes the server's stdin after about
@@ -84,6 +98,10 @@ prompt text is shown, and every decrypt asks for a gesture.
 - **Parent detection is shallow.** hellogate itself usually runs behind such a launcher,
   so its direct parent is the launcher rather than the client. The grace check relies
   mainly on stdin EOF; the parent check is a fallback.
+- **The lazy cache is not authenticated.** It is replayed to the MCP client as the
+  server's self-description, so whoever can write `%LOCALAPPDATA%\hellogate\cache` can
+  change the tool descriptions and instructions the agent sees. That is the same user who
+  could already replace the server's own installation; delete the cache to rebuild it.
 - **Administrator / SYSTEM compromise** is out of scope.
 
 Keep the service account's vault small: everything in it is what an attacker who wins
@@ -127,6 +145,7 @@ command = ["ha-mcp"]
 env     = { HOMEASSISTANT_URL = "http://192.168.1.10:8123", READ_ONLY_MODE = "true" }
 secrets = { HOMEASSISTANT_TOKEN = "op://Agent/Home Assistant/password" }
 # grace = 1.5                          # seconds; skip the prompt if the caller left by then (0 = off)
+# lazy  = true                         # MCP server: no prompt until first use (see How it works)
 # env values (not secrets) expand %VAR% / $VAR, e.g. HA_MCP_CONFIG_DIR = "%USERPROFILE%\\.ha-mcp-write"
 # command[0] is a bare name looked up in absolute PATH entries, or an absolute path.
 # The current directory is never searched: a planted ha-mcp.cmd there would get the secrets.

@@ -12,6 +12,7 @@
     env     = { NAME = "plain value", ... }       # optional, non-secret; %VAR% / $VAR expanded
     secrets = { NAME = "op://vault/item/field" }  # resolved per start
     grace   = 1.5                                 # exec: skip the prompt if the caller left by then
+    lazy    = false                               # exec, MCP servers: unseal on first use (lazy.py)
     # header targets (e.g. Claude Code headersHelper):
     headers = { Authorization = "Bearer {op://vault/item/field}" }
 
@@ -55,6 +56,7 @@ class Target:
     secrets: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     grace: float = DEFAULT_GRACE
+    lazy: bool = False
 
     def references(self) -> list[str]:
         refs = list(self.secrets.values())
@@ -140,11 +142,16 @@ def load(path: Path | None = None) -> Config:
         grace = raw.get("grace", DEFAULT_GRACE)
         if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace <= 30:
             raise ConfigError(f"{where}.grace must be a number of seconds between 0 and 30")
+        lazy = raw.get("lazy", False)
+        if not isinstance(lazy, bool):
+            raise ConfigError(f"{where}.lazy must be true or false")
         t = Target(name, profile, prompt, tuple(command), _str_map(raw.get("env"), f"{where}.env"),
                    _str_map(raw.get("secrets"), f"{where}.secrets"),
-                   _str_map(raw.get("headers"), f"{where}.headers"), float(grace))
+                   _str_map(raw.get("headers"), f"{where}.headers"), float(grace), lazy)
         if not t.command and not t.headers:
             raise ConfigError(f"{where} needs a command (for exec) or headers (for headers)")
+        if t.lazy and not t.command:
+            raise ConfigError(f"{where}.lazy needs a command - it applies to exec of an MCP server")
         for env_name, ref in t.secrets.items():
             if not ref.startswith("op://"):
                 raise ConfigError(f"{where}.secrets.{env_name} must be an op:// reference")

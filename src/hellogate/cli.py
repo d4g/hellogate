@@ -83,6 +83,9 @@ def cmd_exec(conf: cfg.Config, args) -> int:
         raise HellogateError(f"{target.command[0]!r} not found on PATH "
                              f"(the current directory and relative paths are never searched)")
 
+    if target.lazy:
+        return _exec_lazy(conf, target, exe, args)
+
     from .caller import StdinRelay, still_there
     relay = StdinRelay()  # starts reading at once; see caller.py
     present, why = still_there(target.grace, relay)
@@ -91,27 +94,65 @@ def cmd_exec(conf: cfg.Config, args) -> int:
             f"({why}) - no prompt")
         return 0
 
+    env = _child_env(conf, target)
+    # stdout/stderr are inherited; stdin is relayed so the grace check can see EOF.
+    proc = subprocess.Popen([exe, *target.command[1:], *args.args], env=env,
+                            stdin=subprocess.PIPE)
+    env.clear()
+    relay.attach(proc.stdin)
+    _bind(proc)
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            continue  # the console delivers Ctrl+C to the child too; wait for it to exit
+
+
+def _child_env(conf: cfg.Config, target: cfg.Target) -> dict[str, str]:
+    """One gesture; the environment for the wrapped program, secrets included."""
     values = resolve_references(conf, target)
     env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
     # Plain (non-secret) values may reference the environment: %USERPROFILE%, $HOME.
     env.update({k: os.path.expandvars(v) for k, v in target.env.items()})
     env.update(secret_env(target, values))
     values.clear()
+    return env
 
-    # stdout/stderr are inherited; stdin is relayed so the grace check can see EOF.
-    proc = subprocess.Popen([exe, *target.command[1:], *args.args], env=env,
-                            stdin=subprocess.PIPE)
-    env.clear()
-    relay.attach(proc.stdin)
+
+def _bind(proc: subprocess.Popen) -> None:
     from .winjob import bind_to_lifetime
     if not bind_to_lifetime(int(proc._handle)):
         say("warning: could not bind the child to hellogate's lifetime; "
             "it may outlive hellogate if hellogate is killed")
+
+
+def _exec_lazy(conf: cfg.Config, target: cfg.Target, exe: str, args) -> int:
+    from . import lazy
+    from .caller import parent_gone
+
+    argv = [exe, *target.command[1:], *args.args]
+    fp = lazy.fingerprint(argv, target.env)
+    path = lazy.cache_path(target.name)
+
+    def spawn(env):
+        proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        _bind(proc)
+        say(f"{target.name}: unlocked on first use, server started")
+        return proc
+
+    def caller_present(eof):
+        if target.grace <= 0:
+            return True
+        return not eof.wait(target.grace) and not parent_gone()
+
+    proxy = lazy.LazyProxy(sys.stdin.buffer, sys.stdout.buffer, lazy.load_cache(path, fp),
+                           lambda entries: lazy.save_cache(path, fp, entries),
+                           lambda: _child_env(conf, target), spawn, caller_present)
     while True:
         try:
-            return proc.wait()
+            return proxy.run()
         except KeyboardInterrupt:
-            continue  # the console delivers Ctrl+C to the child too; wait for it to exit
+            continue
 
 
 def cmd_headers(conf: cfg.Config, args) -> int:
@@ -136,7 +177,7 @@ def cmd_check(conf: cfg.Config, args) -> int:
         say(f"profile {p.name}: key {'ok' if key else 'MISSING'}, "
             f"sealed {'ok' if blob else 'MISSING'} ({p.sealed})")
     for t in conf.targets.values():
-        mode = "exec" if t.command else "headers"
+        mode = ("exec, lazy" if t.lazy else "exec") if t.command else "headers"
         where = ""
         if t.command:
             exe = find_program(t.command[0])

@@ -17,6 +17,7 @@ ready = False
 for line in sys.stdin:
     msg = json.loads(line)
     m, mid = msg.get("method"), msg.get("id")
+    modern = bool(((msg.get("params") or {}).get("_meta") or {}).get("io.modelcontextprotocol/protocolVersion"))
     def reply(result=None, error=None):
         out = {"jsonrpc": "2.0", "id": mid}
         out.update({"error": error} if error else {"result": result})
@@ -25,12 +26,21 @@ for line in sys.stdin:
         reply({"protocolVersion": msg["params"]["protocolVersion"],
                "capabilities": {"tools": {"listChanged": True}},
                "serverInfo": {"name": "fake", "version": "1"}, "instructions": "be nice"})
+    elif m == "server/discover":
+        reply({"resultType": "complete", "supportedVersions": ["2026-07-28"],
+               "capabilities": {"tools": {"listChanged": True}}, "instructions": "be nice"})
+    elif m == "subscriptions/listen":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+            "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": mid},
+                       "notifications": msg["params"].get("notifications", {})}}) + "\n")
+        sys.stdout.flush()
     elif m == "notifications/initialized":
         ready = True
-    elif not ready:
+    elif not ready and not modern:
         reply(error={"code": -32002, "message": "not initialized"})
     elif m == "tools/list":
-        reply({"tools": [{"name": os.environ["TOOL"]}]})
+        reply({**({"resultType": "complete"} if modern else {}),
+               "tools": [{"name": os.environ["TOOL"]}]})
     elif m == "tools/call":
         reply({"content": [{"type": "text", "text": os.environ["TOKEN"]}]})
 '''
@@ -110,9 +120,9 @@ class Harness:
 
 
 CACHE = {
-    "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": True}},
+    "2025-06-18|initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": True}},
                    "serverInfo": {"name": "fake", "version": "1"}, "instructions": "be nice"},
-    "tools/list": {"tools": [{"name": "t1"}]},
+    "2025-06-18|tools/list": {"tools": [{"name": "t1"}]},
 }
 
 
@@ -155,7 +165,7 @@ def test_without_cache_initialize_unlocks_and_fills_the_cache(tmp_path):
     assert h.out.next()["result"] == {"tools": [{"name": "t1"}]}
     h.close()
     assert h.unlocks == 1
-    assert set(h.saved[-1]) == {"initialize", "tools/list"}
+    assert set(h.saved[-1]) == {"2025-06-18|initialize", "2025-06-18|tools/list"}
 
 
 def test_caller_that_leaves_without_cache_gets_no_prompt(tmp_path):
@@ -185,7 +195,7 @@ def test_stale_tool_list_is_refreshed_and_announced(tmp_path):
     got = [h.out.next(), h.out.next()]
     assert {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"} in got
     h.close()
-    assert h.saved[-1]["tools/list"] == {"tools": [{"name": "t2"}]}
+    assert h.saved[-1]["2025-06-18|tools/list"] == {"tools": [{"name": "t2"}]}
 
 
 def test_protocol_version_mismatch_falls_back_to_the_real_server(tmp_path):
@@ -224,3 +234,79 @@ lazy = {raw}
     else:
         with pytest.raises(ConfigError):
             cfg.load(write_config(text))
+
+
+# -- modern protocol (2026-07-28): no handshake, version in _meta ------------
+
+V = "2026-07-28"
+META = {"_meta": {"io.modelcontextprotocol/protocolVersion": V,
+                  "io.modelcontextprotocol/clientCapabilities": {}}}
+MODERN_CACHE = {
+    f"{V}|server/discover": {"resultType": "complete", "supportedVersions": [V],
+                             "capabilities": {"tools": {"listChanged": True}},
+                             "instructions": "be nice"},
+    f"{V}|tools/list": {"resultType": "complete", "tools": [{"name": "t1"}]},
+}
+
+
+def modern_open(h):
+    h.send(msg("d", "server/discover", META))
+    assert h.out.next()["result"]["instructions"] == "be nice"
+    h.send(msg("l", "tools/list", META))
+    assert h.out.next()["result"]["tools"] == [{"name": "t1"}]
+    h.send(msg("s", "subscriptions/listen",
+               {**META, "notifications": {"toolsListChanged": True, "promptsListChanged": True}}))
+    ack = h.out.next()
+    assert ack["method"] == "notifications/subscriptions/acknowledged"
+    assert ack["params"] == {"_meta": {"io.modelcontextprotocol/subscriptionId": "s"},
+                             "notifications": {"toolsListChanged": True}}  # prompts not offered
+
+
+def test_modern_opening_from_cache_needs_no_unlock(tmp_path):
+    h = Harness(tmp_path, cache=MODERN_CACHE)
+    modern_open(h)
+    assert h.close() == 0
+    assert h.unlocks == 0
+
+
+def test_modern_tool_call_unlocks_without_replay_and_swallows_the_second_ack(tmp_path):
+    h = Harness(tmp_path, cache=MODERN_CACHE)
+    modern_open(h)
+    h.send(msg("c1", "tools/call", {**META, "name": "t1"}))
+    r = h.out.next()
+    assert r["id"] == "c1" and r["result"]["content"][0]["text"] == "s3cret"
+    assert h.out.empty_for(0.5)  # no second acknowledgment, no own responses
+    h.close()
+    assert h.unlocks == 1
+
+
+def test_modern_stale_list_notifies_on_the_subscription(tmp_path):
+    h = Harness(tmp_path, cache=MODERN_CACHE, tool="t2")
+    modern_open(h)
+    h.send(msg("c1", "tools/call", {**META, "name": "t1"}))
+    got = [h.out.next(), h.out.next()]
+    assert {"jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+            "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": "s"}}} in got
+    h.close()
+    assert h.saved[-1][f"{V}|tools/list"]["tools"] == [{"name": "t2"}]
+
+
+def test_modern_without_cache_discover_unlocks_and_fills_the_cache(tmp_path):
+    h = Harness(tmp_path, cache=None)
+    h.send(msg("d", "server/discover", META))
+    assert h.out.next()["result"]["supportedVersions"] == [V]
+    h.send(msg("l", "tools/list", META))
+    assert h.out.next()["result"]["tools"] == [{"name": "t1"}]
+    h.close()
+    assert h.unlocks == 1
+    assert set(h.saved[-1]) == {f"{V}|server/discover", f"{V}|tools/list"}
+
+
+def test_modern_cancelled_listen_is_not_forwarded(tmp_path):
+    h = Harness(tmp_path, cache=MODERN_CACHE)
+    modern_open(h)
+    h.send(msg(None, "notifications/cancelled", {"requestId": "s"}))
+    h.send(msg("c1", "tools/call", {**META, "name": "t1"}))
+    assert h.out.next()["id"] == "c1"
+    assert h.out.empty_for(0.5)
+    h.close()

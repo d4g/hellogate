@@ -1,29 +1,41 @@
 """Lazy exec for MCP servers: no prompt until the server is actually used.
 
 An MCP client starts every configured server when a session opens and asks
-for its tool list at once, but most sessions never call a tool. A target with
+what it offers at once, but most sessions never call a tool. A target with
 `lazy = true` therefore does not start its command right away. hellogate
 speaks the stdio transport itself (one JSON-RPC message per line) and answers
-the handshake from a cache written by the previous run:
+the opening exchange from a cache written by earlier runs.
 
-    initialize, notifications/initialized, ping,
-    tools/list, resources/list, resources/templates/list, prompts/list
-    (first page only - a request with a cursor is a real request)
+Both protocol eras are handled:
 
-The first message that is anything else - a tool call, a resource read - is
-the moment of use: one Windows Hello gesture, the secrets are resolved, the
-command starts, hellogate replays the client's own initialize to it, and from
-then on every line is passed through unchanged in both directions.
+- Modern (2026-07-28 and later; stateless). Every request carries its
+  protocol version in `_meta`. hellogate answers `server/discover` and the
+  first page of `tools/list`, `resources/list`, `resources/templates/list`
+  and `prompts/list` from the cache, and acknowledges `subscriptions/listen`
+  itself (only the list-changed types the cached capabilities advertise),
+  holding the subscription until the server runs. After unlocking nothing is
+  replayed: held subscriptions are forwarded and the server's duplicate
+  acknowledgments swallowed.
+- Legacy (2025-11-25 and earlier; `initialize` handshake). hellogate answers
+  `initialize`, `notifications/initialized`, `ping` and the same list methods,
+  and after unlocking replays the client's own `initialize` to the server.
 
-The cache holds what the server said about itself (capabilities, instructions,
-tool schemas), never a secret. It is keyed by a fingerprint of the command,
-the executable and the non-secret environment, so a reinstall or a changed
-DISABLED_TOOLS starts from scratch. After unlocking, hellogate asks the real
-server for every list it served from the cache; if one differs, the cache is
-rewritten and the client gets the matching list_changed notification.
+Cache entries are keyed by protocol version and method. The first message
+that is anything else - a tool call, a resource read - is the moment of use:
+one Windows Hello gesture, the secrets are resolved, the command starts, and
+from then on every line is passed through unchanged in both directions.
 
-Without a usable cache the first initialize unlocks immediately (and fills the
-cache), behind the same grace-period check as plain exec.
+The cache holds what the server said about itself (capabilities,
+instructions, tool schemas), never a secret. It is keyed by a fingerprint of
+the command, the executable and the non-secret environment, so a reinstall or
+a changed DISABLED_TOOLS starts from scratch. After unlocking, hellogate asks
+the real server for every list it served from the cache; if one differs, the
+cache is rewritten and the client is told through the matching list_changed
+notification (on its subscription, for modern clients).
+
+Without a usable cache the opening message (`server/discover` or
+`initialize`) unlocks immediately and the cache fills from the real answers,
+behind the same grace-period check as plain exec.
 
 A cancelled gesture fails the triggering request, and every request already
 queued behind it, with a JSON-RPC error; the next request asks again.
@@ -43,12 +55,19 @@ from pathlib import Path
 from . import __version__
 from .errors import HelloCancelled, HellogateError
 
-CACHED = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+DISCOVER = "server/discover"
+LISTEN = "subscriptions/listen"
+ACK = "notifications/subscriptions/acknowledged"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_SUB = "io.modelcontextprotocol/subscriptionId"
+# list method -> (capability, list-changed notification, subscriptions/listen filter key)
 LIST_CHANGED = {
-    "tools/list": ("tools", "notifications/tools/list_changed"),
-    "resources/list": ("resources", "notifications/resources/list_changed"),
-    "resources/templates/list": ("resources", "notifications/resources/list_changed"),
-    "prompts/list": ("prompts", "notifications/prompts/list_changed"),
+    "tools/list": ("tools", "notifications/tools/list_changed", "toolsListChanged"),
+    "resources/list": ("resources", "notifications/resources/list_changed", "resourcesListChanged"),
+    "resources/templates/list": ("resources", "notifications/resources/list_changed",
+                                 "resourcesListChanged"),
+    "prompts/list": ("prompts", "notifications/prompts/list_changed", "promptsListChanged"),
 }
 OWN = "hellogate:"         # id prefix of requests hellogate sends itself
 INIT_TIMEOUT = 120.0       # seconds the real server gets to answer the replayed initialize
@@ -81,7 +100,7 @@ def load_cache(path: Path, fp: str) -> dict | None:
     if not isinstance(data, dict) or data.get("fingerprint") != fp:
         return None
     entries = data.get("entries")
-    if not isinstance(entries, dict) or not isinstance(entries.get("initialize"), dict):
+    if not isinstance(entries, dict) or not entries:
         return None
     return entries
 
@@ -101,20 +120,23 @@ def _is_request(msg: dict) -> bool:
     return "id" in msg and isinstance(msg.get("method"), str)
 
 
+def _key(version, method: str) -> str:
+    return f"{version}|{method}"
+
+
 class LazyProxy:
     """One client connection on `inp`/`out`; the real server is started by `spawn`.
 
     unlock()      -> environment for the child (one gesture); raises HelloCancelled
     spawn(env)    -> Popen with stdin and stdout as pipes
     save(entries) -> persist the cache
-    caller_present() -> grace-period check, used only when there is no cache
+    caller_present(eof) -> grace-period check, used only when there is no cache
     """
 
     def __init__(self, inp, out, cache: dict | None, save: Callable[[dict], None],
                  unlock: Callable[[], dict], spawn: Callable[[dict], subprocess.Popen],
                  caller_present: Callable[[threading.Event], bool]) -> None:
         self.out = out
-        self.cache = dict(cache) if cache else None
         self.entries = dict(cache or {})
         self.save = save
         self.unlock = unlock
@@ -125,10 +147,14 @@ class LazyProxy:
         self.eof = threading.Event()
         self.write_lock = threading.Lock()
         self.child_lock = threading.Lock()
-        self.init_params: dict | None = None
-        self.pending: list[bytes] = []   # notifications that arrived before the child
-        self.served: set[str] = set()    # list methods answered from the cache
-        self.capture: dict = {}          # client request id -> cacheable method
+        self.init_params: dict | None = None  # legacy: the client's initialize params
+        self.legacy_cached = False             # legacy: initialize answered from the cache
+        self.pending: list[bytes] = []         # notifications that arrived before the child
+        self.served: dict[str, dict] = {}      # cache key -> params of the request served
+        self.held: dict = {}                   # modern: id -> subscriptions/listen line
+        self.subs: dict = {}                   # modern: id -> acknowledged filter
+        self.swallow_ack: set = set()          # server acks for subscriptions we acked
+        self.capture: dict = {}                # client request id -> cache key
         self.own: dict[str, dict] = {}
         self.own_ready = threading.Event()
         threading.Thread(target=self._read, args=(inp,), name="client-reader", daemon=True).start()
@@ -168,6 +194,22 @@ class LazyProxy:
             msg["params"] = params
         self._to_child(json.dumps(msg).encode())
 
+    def _version(self, params: dict):
+        """(protocol version, modern?) of a request."""
+        v = (params.get("_meta") or {}).get(META_VERSION)
+        if v:
+            return v, True
+        return (self.init_params or {}).get("protocolVersion"), False
+
+    def _cache_key(self, msg: dict) -> str | None:
+        """Cache key of a cacheable request, else None."""
+        method, params = msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            return _key(params.get("protocolVersion"), method)
+        if method == DISCOVER or (method in LISTS and not params.get("cursor")):
+            return _key(self._version(params)[0], method)
+        return None
+
     # -- main loop -----------------------------------------------------------
     def run(self) -> int:
         while True:
@@ -195,9 +237,11 @@ class LazyProxy:
         except ValueError:
             msg = None
         if isinstance(msg, dict) and _is_request(msg):
-            m = msg["method"]
-            if m == "initialize" or (m in CACHED and not (msg.get("params") or {}).get("cursor")):
-                self.capture[msg["id"]] = m
+            key = self._cache_key(msg)
+            if key:
+                self.capture[msg["id"]] = key
+            if msg["method"] == LISTEN:
+                self.subs[msg["id"]] = (msg.get("params") or {}).get("notifications") or {}
         try:
             self._to_child(line)
         except OSError:
@@ -212,34 +256,66 @@ class LazyProxy:
             return self._start(line, None)
         method, mid = msg.get("method"), msg.get("id")
         params = msg.get("params") or {}
+        request = _is_request(msg)
 
         if method == "initialize":
             self.init_params = params
-            c = self.cache
-            if c and c["initialize"].get("protocolVersion") == params.get("protocolVersion"):
-                self._reply(mid, c["initialize"])
+            key = _key(params.get("protocolVersion"), method)
+            if key in self.entries:
+                self.legacy_cached = True
+                self._reply(mid, self.entries[key])
                 return None
-            if not self.caller_present(self.eof):
-                _say("caller went away before the server was used - no prompt")
-                return "gone"
-            return self._start(line, msg, replay_init=False)
-        if method == "notifications/initialized" and self.cache:
+            return self._open_uncached(line, msg)
+        if method == "notifications/initialized" and self.legacy_cached:
             return None
-        if method == "ping" and _is_request(msg):
+        if method == "ping" and request:
             self._reply(mid, {})
             return None
-        if (method in CACHED and _is_request(msg) and not params.get("cursor")
-                and self.cache and method in self.cache):
-            self._reply(mid, self.cache[method])
-            self.served.add(method)
+        key = self._cache_key(msg) if request else None
+        if key:
+            if key in self.entries:
+                self._reply(mid, self.entries[key])
+                if method != DISCOVER:
+                    self.served[key] = params
+                return None
+            if method == DISCOVER:
+                return self._open_uncached(line, msg)
+            return self._start(line, msg)
+        if method == LISTEN and request and self._version(params)[1]:
+            return self._hold_listen(line, msg)
+        if method == "notifications/cancelled" and params.get("requestId") in self.held:
+            rid = params["requestId"]
+            del self.held[rid]
+            self.subs.pop(rid, None)
             return None
-        if not _is_request(msg):
-            self.pending.append(line)  # e.g. notifications/cancelled; replayed to the child
+        if not request:
+            self.pending.append(line)  # replayed to the child
             return None
         return self._start(line, msg)
 
+    def _open_uncached(self, line: bytes, msg: dict) -> str | None:
+        """Opening message with nothing cached: unlock now, unless the caller already left."""
+        if not self.caller_present(self.eof):
+            _say("caller went away before the server was used - no prompt")
+            return "gone"
+        return self._start(line, msg)
+
+    def _hold_listen(self, line: bytes, msg: dict) -> None:
+        version = self._version(msg.get("params") or {})[0]
+        caps = (self.entries.get(_key(version, DISCOVER)) or {}).get("capabilities") or {}
+        wanted = (msg.get("params") or {}).get("notifications") or {}
+        agreed = {}
+        for cap, _, flag in LIST_CHANGED.values():
+            if wanted.get(flag) and (caps.get(cap) or {}).get("listChanged"):
+                agreed[flag] = True
+        self.held[msg["id"]] = line
+        self.subs[msg["id"]] = agreed
+        self._emit({"jsonrpc": "2.0", "method": ACK,
+                    "params": {"_meta": {META_SUB: msg["id"]}, "notifications": agreed}})
+        return None
+
     # -- unlocking -----------------------------------------------------------
-    def _start(self, line: bytes, msg: dict | None, replay_init: bool = True) -> None:
+    def _start(self, line: bytes, msg: dict | None) -> None:
         _say(f"first use ({(msg or {}).get('method') or 'unparsed message'}) - asking Windows Hello")
         try:
             env = self.unlock()
@@ -258,30 +334,30 @@ class LazyProxy:
         threading.Thread(target=self._pump, args=(self.child,), name="server-pump",
                          daemon=True).start()
 
-        if not replay_init or self.init_params is None:
-            # Eager path: the client's own initialize goes through.
-            self._forward(line)
-            for n in self.pending:
-                self._forward(n)
-            self.pending.clear()
-            return None
+        triggering_init = isinstance(msg, dict) and msg.get("method") == "initialize"
+        if self.legacy_cached and not triggering_init:
+            # Legacy client answered from the cache: the server has not been initialised.
+            self._own("init", "initialize", self.init_params)
+            if not self.own_ready.wait(INIT_TIMEOUT) or "result" not in self.own.get("init", {}):
+                _say("the server did not answer the replayed initialize - stopped it")
+                child, self.child = self.child, None
+                child.kill()
+                child.wait()
+                if msg is not None and _is_request(msg):
+                    self._error(msg.get("id"), "hellogate: the server failed to initialize")
+                return None
+            self._to_child(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
 
-        self._own("init", "initialize", self.init_params)
-        if not self.own_ready.wait(INIT_TIMEOUT) or "result" not in self.own.get("init", {}):
-            _say("the server did not answer the replayed initialize - stopped it")
-            child, self.child = self.child, None
-            child.kill()
-            child.wait()
-            if msg is not None and _is_request(msg):
-                self._error(msg.get("id"), "hellogate: the server failed to initialize")
-            return None
-        self._to_child(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        for sid, held_line in self.held.items():
+            self.swallow_ack.add(sid)
+            self._forward(held_line)
+        self.held.clear()
         for n in self.pending:
             self._forward(n)
         self.pending.clear()
         self._forward(line)
-        for m in sorted(self.served):
-            self._own(m, m)
+        for key, params in sorted(self.served.items()):
+            self._own(key, key.split("|", 1)[1], params or None)
         return None
 
     def _refuse(self, msg: dict | None, text: str) -> None:
@@ -303,8 +379,8 @@ class LazyProxy:
                 queued = json.loads(line)
             except ValueError:
                 queued = None
-            if isinstance(queued, dict) and _is_request(queued) and queued["method"] not in (
-                    "ping", *CACHED):
+            if (isinstance(queued, dict) and _is_request(queued)
+                    and queued["method"] not in ("ping", LISTEN, "initialize", DISCOVER, *LISTS)):
                 self._error(queued.get("id"), text)
             else:
                 self.q.put(line)
@@ -317,14 +393,20 @@ class LazyProxy:
                     msg = json.loads(line)
                 except ValueError:
                     msg = None
-                if isinstance(msg, dict) and "method" not in msg and "id" in msg:
-                    mid = msg["id"]
-                    if isinstance(mid, str) and mid.startswith(OWN):
-                        self._own_response(mid[len(OWN):], msg)
-                        continue
-                    method = self.capture.pop(mid, None)
-                    if method and isinstance(msg.get("result"), dict):
-                        self._store(method, msg["result"], notify=False)
+                if isinstance(msg, dict):
+                    if "method" not in msg and "id" in msg:
+                        mid = msg["id"]
+                        if isinstance(mid, str) and mid.startswith(OWN):
+                            self._own_response(mid[len(OWN):], msg)
+                            continue
+                        key = self.capture.pop(mid, None)
+                        if key and isinstance(msg.get("result"), dict):
+                            self._store(key, msg["result"], notify=False)
+                    elif msg.get("method") == ACK:
+                        sid = ((msg.get("params") or {}).get("_meta") or {}).get(META_SUB)
+                        if sid in self.swallow_ack:
+                            self.swallow_ack.discard(sid)
+                            continue
                 with self.write_lock:
                     self.out.write(line)
                     self.out.flush()
@@ -337,24 +419,33 @@ class LazyProxy:
         if name == "init":
             self.own["init"] = msg
             if isinstance(msg.get("result"), dict):
-                self._store("initialize", msg["result"], notify=False)
+                self._store(_key((self.init_params or {}).get("protocolVersion"), "initialize"),
+                            msg["result"], notify=False)
             self.own_ready.set()
-        elif name in CACHED and isinstance(msg.get("result"), dict):
+        elif "|" in name and isinstance(msg.get("result"), dict):
             self._store(name, msg["result"], notify=True)
 
-    def _store(self, method: str, result: dict, notify: bool) -> None:
-        old = self.entries.get(method)
-        self.entries[method] = result
+    def _store(self, key: str, result: dict, notify: bool) -> None:
+        old = self.entries.get(key)
+        self.entries[key] = result
         if old == result:
             return
-        if "initialize" in self.entries:
-            try:
-                self.save(self.entries)
-            except OSError as e:
-                _say(f"could not write the cache: {e}")
-        if notify and old is not None:
-            cap, note = LIST_CHANGED[method]
-            caps = (self.entries.get("initialize") or {}).get("capabilities") or {}
-            if (caps.get(cap) or {}).get("listChanged"):
-                self._emit({"jsonrpc": "2.0", "method": note})
-            _say(f"{method} changed since the cached copy - cache updated")
+        try:
+            self.save(self.entries)
+        except OSError as e:
+            _say(f"could not write the cache: {e}")
+        if not (notify and old is not None):
+            return
+        method = key.split("|", 1)[1]
+        cap, note, flag = LIST_CHANGED[method]
+        _say(f"{method} changed since the cached copy - cache updated")
+        if self.subs:  # modern: only on subscriptions that asked for it
+            for sid, flt in self.subs.items():
+                if flt.get(flag):
+                    self._emit({"jsonrpc": "2.0", "method": note,
+                                "params": {"_meta": {META_SUB: sid}}})
+            return
+        caps = (self.entries.get(_key((self.init_params or {}).get("protocolVersion"),
+                                      "initialize")) or {}).get("capabilities") or {}
+        if (caps.get(cap) or {}).get("listChanged"):
+            self._emit({"jsonrpc": "2.0", "method": note})

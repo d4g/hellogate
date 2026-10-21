@@ -47,18 +47,26 @@ prompt text is shown, and every decrypt asks for a gesture.
 - **No secret cache.** Every start costs one gesture and one 1Password read.
 - **Lazy MCP servers** (`lazy = true`): an MCP client starts every server when a session
   opens, but most sessions never call a tool. A lazy target does not start its command
-  then. hellogate answers the MCP handshake itself (`initialize`, `ping`, the first page
-  of `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) from a
-  cache of what the server said about itself last time, and asks for the gesture on the
-  first other message, typically the first tool call. It then starts the server, replays
-  the client's `initialize` to it and passes every line through unchanged. The cache
-  (`%LOCALAPPDATA%\hellogate\cache\<target>.json`) holds capabilities, instructions and
-  tool schemas, never a secret; it is keyed by the command, the executable's size and
-  mtime, and the non-secret `env`. After unlocking, every list served from the cache is
-  re-read from the server; a changed one rewrites the cache and sends the client the
-  matching `list_changed` notification. With no usable cache the first `initialize`
-  unlocks at once and fills it. A cancelled gesture fails that request, and those queued
-  behind it, with a JSON-RPC error; the next request asks again.
+  then. hellogate speaks the stdio transport itself and answers the opening exchange
+  from a cache of what the server said about itself last time:
+  - *Modern protocol* (2026-07-28+, stateless, version in each request's `_meta`):
+    `server/discover` and the first page of `tools/list`, `resources/list`,
+    `resources/templates/list`, `prompts/list`. `subscriptions/listen` is acknowledged
+    by hellogate (only list-changed types the cached capabilities offer) and held until
+    the server runs; the server's own acknowledgment is then swallowed.
+  - *Legacy protocol* (`initialize` handshake): `initialize`, `notifications/initialized`,
+    `ping` and the same list methods; after unlocking hellogate replays the client's
+    `initialize` to the server.
+
+  The first other message, typically a tool call, asks for the gesture, starts the
+  server and from then on every line passes through unchanged. The cache
+  (`%LOCALAPPDATA%\hellogate\cache\<target>.json`, entries keyed by protocol version and
+  method) holds capabilities, instructions and tool schemas, never a secret; it is
+  keyed by the command, the executable's size and mtime, and the non-secret `env`. After
+  unlocking, every list served from the cache is re-read; a changed one rewrites the
+  cache and is announced with the matching `list_changed` notification. With no usable
+  cache the opening message unlocks at once and fills it. A cancelled gesture fails that
+  request, and those queued behind it, with a JSON-RPC error; the next request asks again.
 - **Only callers that stay get a prompt.** Some clients start a server and drop it again
   at once. The Claude Code VS Code extension does this on every window load: an extra,
   channel-less process fills a config cache and closes the server's stdin after about

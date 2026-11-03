@@ -215,4 +215,4 @@ on any OS.
 
 ## License
 
-MIT
+[The Unlicense](LICENSE): public domain, no rights reserved, no warranty.

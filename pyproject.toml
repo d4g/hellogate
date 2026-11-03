@@ -3,7 +3,7 @@ name = "hellogate"
 version = "0.2.1"
 description = "Gate secrets behind Windows Hello: unseal a 1Password service account token per use and hand only the resolved secrets to a program."
 readme = "README.md"
-license = "MIT"
+license = "Unlicense"
 license-files = ["LICENSE"]
 authors = [{ name = "dag" }]
 # onepassword-sdk 0.4.1 ships Windows wheels for CPython 3.9-3.13; tomllib needs 3.11.
@@ -15,7 +15,6 @@ dependencies = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: Microsoft :: Windows :: Windows 10",
     "Operating System :: Microsoft :: Windows :: Windows 11",
     "Programming Language :: Python :: 3",

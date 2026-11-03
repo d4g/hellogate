@@ -9,10 +9,10 @@ review can start from the delta instead of from zero.
   `src/hellogate/` (`caller`, `cli`, `config`, `core`, `errors`, `hello`,
   `onepassword`, `sealed`, `winjob`, `__main__`), `pyproject.toml`, `README.md`,
   `.gitignore`. Tests were read for context only.
-- **Deployment checked alongside:** the homelab integration (project-scoped
-  `.mcp.json` starting `hellogate --config tools/ha-mcp/hellogate.toml exec <target>`
-  for a read-only and a write instance of `ha-mcp`), and its design record,
-  homelab ADR 0016 "Agent secret access for Home Assistant".
+- **Deployment checked alongside:** the author's own integration — a
+  project-scoped `.mcp.json` starting
+  `hellogate --config tools/ha-mcp/hellogate.toml exec <target>` for a read-only
+  and a write instance of `ha-mcp`.
 - **Method:** static reading by an AI reviewer (Claude Code `/security-review`),
   one identification pass and an independent false-positive pass per finding.
   Nothing was executed against real secrets. Interpreter behaviour was verified
@@ -22,7 +22,7 @@ review can start from the delta instead of from zero.
 
 ## Threat model the code was measured against
 
-From the README and ADR 0016. hellogate **claims** to defend against:
+From the README. hellogate **claims** to defend against:
 
 1. Theft of the disk or the sealed blob — the 1Password service account token is
    sealed under a non-exportable Windows Hello key.
@@ -46,7 +46,7 @@ It **concedes**:
 | | |
 |---|---|
 | Category | executable search-path hijack |
-| Severity | Medium for the published tool; not exploitable in the homelab deployment |
+| Severity | Medium for the published tool; not exploitable in the project-scoped deployment |
 | Location | `src/hellogate/cli.py`, `cmd_exec` and `cmd_check` (formerly `shutil.which(target.command[0])`) |
 | Status | Fixed: `find_program()` in `cli.py`, tests in `tests/test_cli.py` |
 
@@ -67,9 +67,9 @@ start the real `ha-mcp`, so nothing looks wrong. This breaks guarantee 3 and the
 premise that a prompt matching a start you just made is safe to approve, and the
 attacker needs neither the user's account nor the config file.
 
-**Why the homelab deployment was not exposed.** It is project-scoped with a
-relative `--config` inside the homelab repository, so the server only starts with
-that repository as working directory. Anyone who can plant a file there can also
+**Why the project-scoped deployment was not exposed.** It is registered per
+project with a relative `--config` inside that project's repository, so the server
+only starts with that repository as working directory. Anyone who can plant a file there can also
 edit `command` in the config.
 
 **Fix.** `find_program()` never consults the current directory: a bare name is
@@ -91,7 +91,7 @@ Neither changes the fix.
 | Agent edits the in-repo config (flip `READ_ONLY_MODE`, change `command` or `prompt`) | Config is trusted by design; same-user code is conceded. A deployment concern (keep the config outside agent-writable paths if that matters), not a code flaw. |
 | Planting a blob sealed with the public key (no gesture needed) | Only makes the victim use the attacker's own service account; no disclosure. |
 | Swapping sealed blobs between profiles | Blocked by the AES-GCM AAD binding of profile and key name and the profile/key-name equality check in `core.py`. |
-| Prompt text spoofing | Conceded by README and ADR. |
+| Prompt text spoofing | Conceded by the README. |
 | Resolved secret readable in the child's environment or memory; service account token lingering as an immutable `str` | Conceded (same-user memory access). |
 | Secrets in error messages | `onepassword.py` interpolates SDK exception text and the `op://` reference, not the token; no evidence the SDK echoes it. Tracebacks do not print locals. `enroll` prints vault titles only. |
 | Service account token reaching the child | It never does: used in-process by the SDK only; the child env is `os.environ` minus `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_SESSION`, plus the target's own `env` and `secrets`. |

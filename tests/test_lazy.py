@@ -278,6 +278,17 @@ def test_cache_round_trip_and_fingerprint(tmp_path):
     assert lazy.load_cache(p, fp) is None
 
 
+def test_cache_survives_a_hellogate_update_but_not_a_format_change(tmp_path, monkeypatch):
+    p = tmp_path / "x.json"
+    argv, env = [sys.executable, "-m", "x"], {"A": "1"}
+    lazy.save_cache(p, lazy.fingerprint(argv, env), CACHE)
+    import hellogate
+    monkeypatch.setattr(hellogate, "__version__", "99.0.0")
+    assert lazy.load_cache(p, lazy.fingerprint(argv, env)) == CACHE
+    monkeypatch.setattr(lazy, "CACHE_FORMAT", lazy.CACHE_FORMAT + 1)
+    assert lazy.load_cache(p, lazy.fingerprint(argv, env)) is None
+
+
 @pytest.mark.parametrize("raw,ok", [("true", True), ("false", True), ('"yes"', False)])
 def test_lazy_config_value(write_config, raw, ok):
     from hellogate import config as cfg

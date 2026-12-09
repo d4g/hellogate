@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,15 +83,32 @@ def take(target: str) -> None:
         pass
 
 
-def release() -> None:
-    """Remove the record if it is this process's."""
+def _remove_if(names_it: Callable[[dict], bool]) -> None:
     path = record_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("pid") == os.getpid():
+        if names_it(json.loads(path.read_text(encoding="utf-8"))):
             path.unlink()
     except (OSError, ValueError, AttributeError):
         pass
+
+
+def release() -> None:
+    """Remove the record if it names this process (its pid cannot be reused while it runs)."""
+    _remove_if(lambda data: data.get("pid") == os.getpid())
+
+
+def releaser(pid: int) -> Callable[[], None]:
+    """For a process about to be ended, which cannot remove its own record: read its
+    creation time now, while it runs, and return a function that removes the record later
+    if the record still names exactly that process. Without a known creation time it
+    removes nothing, because a reused pid would match another holder's record."""
+    created = _created(pid)
+
+    def release_it() -> None:
+        if created:
+            _remove_if(lambda data: data.get("pid") == pid and data.get("created") == created)
+
+    return release_it
 
 
 def current() -> Holder | None:

@@ -8,14 +8,22 @@ mutex as abandoned, which the next waiter takes as its own.
 So the gesture never happens in the process that talks to the caller. That
 process starts hellogate again as an unlock child, which does the gesture, the
 1Password lookup and the start of the target exactly as a plain `exec` or
-`headers` does. The child reports only its state, one word per line, on a
+`headers` does. The child reports only its state, one line each, on a
 dedicated inherited pipe:
 
-    prompting   it holds the prompt mutex and is about to ask Windows Hello
-    unlocked    the gesture succeeded; the target runs (or the headers are written)
+    prompting <pid>   it holds the prompt mutex and is about to ask Windows Hello;
+                      <pid> is its own, which names it in the holder record
+    unlocked          the gesture succeeded; the target runs (or the headers are written)
 
 No secret travels on that pipe. The supervisor gives the child `deadline`
 seconds from "prompting" to "unlocked" and ends it otherwise.
+
+The pid is needed because on Windows the process the supervisor starts can be a
+launcher (venv redirector, uv trampoline) whose child is the real interpreter
+(measured 2026-12-09: Popen pid 15132, interpreter 21976). Before ending the
+child, the supervisor closes the Windows Hello dialog that this pid owns
+(owner.py): ending the process alone leaves the dialog open. Afterwards it
+removes the holder record the child can no longer remove itself.
 """
 from __future__ import annotations
 
@@ -35,6 +43,18 @@ PROMPTING, UNLOCKED = "prompting", "unlocked"
 PROMPT_WAIT_S = 120              # how long the child waits for another prompt to finish (hello.py)
 WAIT_LIMIT = PROMPT_WAIT_S + 30  # seconds from the start to "prompting": that wait plus slack
 POLL = 0.1                       # seconds between checks of `abort`
+CLOSE_WAIT = 2.0                 # seconds to wait for a dialog asked to close to be gone
+
+
+def _encode(state: str) -> str:
+    """The line for `state`: "prompting" carries the sender's own pid (see above)."""
+    return f"{state} {os.getpid()}" if state == PROMPTING else state
+
+
+def _decode(line: str) -> tuple[str, int | None]:
+    """A state line as (state, pid); pid is None where the line carries none."""
+    state, _, rest = line.partition(" ")
+    return state, int(rest) if rest.isascii() and rest.isdigit() else None
 
 
 # -- child side ------------------------------------------------------------------
@@ -69,7 +89,7 @@ def report(state: str) -> None:
     if _out is None and not claim():
         return
     try:
-        _out.write(state + "\n")
+        _out.write(_encode(state) + "\n")
         _out.flush()
         if state == UNLOCKED:
             _out.close()
@@ -110,12 +130,38 @@ def _reader(fd: int, q: queue.Queue) -> None:
     q.put(None)  # the child closed its end or died
 
 
-def _end(proc: subprocess.Popen) -> None:
+def _end(proc: subprocess.Popen, unlocker: int) -> None:
+    """Kill the child, then remove the holder record that the unlocking process can no
+    longer remove itself."""
+    release = holder.releaser(unlocker)  # reads its creation time while it still runs
     try:
         proc.kill()
     except OSError:
         pass
     proc.wait()
+    release()
+
+
+def _close_dialog(pid: int) -> bool:
+    """Close the Windows Hello dialog owned by process `pid` (owner.py) and wait until it is
+    gone, so that the child is not ended before the dialog took the request. True only if
+    a dialog was found and is gone."""
+    if sys.platform != "win32":
+        return False
+    from . import owner
+    asked = owner.close_dialogs(pid)
+    return bool(asked) and owner.gone(asked, CLOSE_WAIT)
+
+
+def _timeout(deadline: float, broker: bool, closed: bool) -> PromptTimeout:
+    if closed:
+        seen = "was running; hellogate closed the Windows Hello dialog"
+    elif broker:
+        seen = "was running: a Windows Hello dialog may still be open - cancel it"
+    else:
+        seen = "was not running: the dialog was never shown"
+    return PromptTimeout(f"no Windows Hello gesture within {deadline:g}s "
+                         f"({holder.BROKER} {seen}); call again")
 
 
 def _busy() -> PromptBusy:
@@ -141,6 +187,7 @@ def start(argv: list[str], *, deadline: float, wait_limit: float = WAIT_LIMIT,
           abort: threading.Event | None = None,
           on_spawn: Callable[[subprocess.Popen], None] | None = None,
           broker_check: Callable[[], bool] = holder.broker_running,
+          dialog_close: Callable[[int], bool] = _close_dialog,
           **popen) -> subprocess.Popen:
     """Start the unlock child; return it once it reports "unlocked".
 
@@ -151,6 +198,10 @@ def start(argv: list[str], *, deadline: float, wait_limit: float = WAIT_LIMIT,
     on_spawn:     called with the child at once, e.g. to tie it to our lifetime
     broker_check: on a timeout, asked before the child is ended whether a Windows
                   Hello dialog process exists ("hidden" vs "never shown")
+    dialog_close: on a timeout or an abort after "prompting", before the child is
+                  ended, asked to close the dialog owned by the unlocking process; True
+                  if a dialog was closed and is gone. Ending the child alone leaves the
+                  dialog open (measured 2026-12-09).
 
     On every failure the child is ended first, then one of these is raised:
     PromptTimeout (no gesture within deadline), PromptBusy (no prompt within
@@ -163,11 +214,14 @@ def start(argv: list[str], *, deadline: float, wait_limit: float = WAIT_LIMIT,
     threading.Thread(target=_reader, args=(r, q), name="unlock-state", daemon=True).start()
     until = time.monotonic() + wait_limit
     prompting = False
+    unlocker = proc.pid  # until "prompting" names the real interpreter
     try:
         if on_spawn is not None:
             on_spawn(proc)
         while True:
             if abort is not None and abort.is_set():
+                if prompting:  # the caller gave up: its dialog must not outlive it
+                    dialog_close(unlocker)
                 raise CallerCancelled()
             left = until - time.monotonic()
             try:
@@ -180,17 +234,16 @@ def start(argv: list[str], *, deadline: float, wait_limit: float = WAIT_LIMIT,
                     continue
                 if not prompting:
                     raise _busy()
-                seen = ("was running: the dialog may be hidden behind other windows"
-                        if broker_check() else "was not running: the dialog was never shown")
-                raise PromptTimeout(f"no Windows Hello gesture within {deadline:g}s "
-                                    f"({holder.BROKER} {seen}); call again")
-            if state == PROMPTING:
-                prompting = True
-                until = time.monotonic() + deadline
-            elif state == UNLOCKED:
-                return proc
-            elif state is None:  # the child closed the pipe: it ended or is ending
+                raise _timeout(deadline, broker_check(), dialog_close(unlocker))
+            if state is None:  # the child closed the pipe: it ended or is ending
                 raise _outcome(proc.wait())
+            word, pid = _decode(state)
+            if word == PROMPTING:
+                prompting = True
+                unlocker = pid or unlocker
+                until = time.monotonic() + deadline
+            elif word == UNLOCKED:
+                return proc
     except BaseException:
-        _end(proc)
+        _end(proc, unlocker)
         raise

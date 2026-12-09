@@ -54,7 +54,7 @@ import queue
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .errors import HellogateError
@@ -89,15 +89,25 @@ def cache_path(target_name: str) -> Path:
     return base / f"{target_name}.json"
 
 
-def fingerprint(argv: list[str], env: dict[str, str]) -> str:
-    """What the server's self-description depends on, secrets excluded."""
+def _stamp(path: str) -> list[int] | None:
     try:
-        st = os.stat(argv[0])
-        stamp = [st.st_size, st.st_mtime_ns]
+        st = os.stat(path)
+        return [st.st_size, st.st_mtime_ns]
     except OSError:
-        stamp = None
-    blob = json.dumps({"format": CACHE_FORMAT, "argv": argv, "exe": stamp,
-                       "env": sorted(env.items())}, sort_keys=True)
+        return None
+
+
+def fingerprint(argv: list[str], env: dict[str, str], files: Sequence[str] = ()) -> str:
+    """What the server's self-description depends on, secrets excluded.
+
+    `files` are further files whose size and mtime count, such as an HTTP
+    target's certificate file.
+    """
+    parts = {"format": CACHE_FORMAT, "argv": argv, "exe": _stamp(argv[0]),
+             "env": sorted(env.items())}
+    if files:  # only then: the fingerprints of existing exec targets stay as they were
+        parts["files"] = [[f, _stamp(f)] for f in files]
+    blob = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 

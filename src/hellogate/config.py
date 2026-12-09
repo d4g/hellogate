@@ -16,6 +16,14 @@
     prompt_timeout = 90                           # seconds for the gesture, then give up (supervisor.py)
     # header targets (e.g. Claude Code headersHelper):
     headers = { Authorization = "Bearer {op://vault/item/field}" }
+    # HTTP targets (an MCP server over HTTPS, reached through bridge.py):
+    url     = "https://host/mcp"
+    cafile  = "<path>"           # the one certificate file trusted; %VAR% / $VAR expanded,
+                                 # relative to this file's directory
+    headers = { ... }            # as above, sent with every request
+    request_timeout = 1500       # seconds a request may wait for each step (connect, send,
+                                 # each read of the answer); not a cap on the whole request
+    # grace, lazy, prompt_timeout and env as for exec targets
 
 Lookup order for the file: --config, then $HELLOGATE_CONFIG, then
 %APPDATA%\\hellogate\\config.toml. Relative `sealed` paths resolve against the
@@ -39,6 +47,10 @@ DEFAULT_GRACE = 1.5
 # Seconds a Windows Hello prompt may stay unanswered before hellogate gives up
 # and ends the unlock child (see supervisor.py). Must be positive: there is no "wait forever".
 DEFAULT_PROMPT_TIMEOUT = 90.0
+# Seconds an HTTP target's request may wait for each step (connect, send, each read of
+# the answer). Above the longest approval wait of the server this was built for (1400 s),
+# so a request waiting for a human is not cut off. Not a cap on the whole request.
+DEFAULT_REQUEST_TIMEOUT = 1500.0
 NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 KEY_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -62,6 +74,14 @@ class Target:
     grace: float = DEFAULT_GRACE
     lazy: bool = False
     prompt_timeout: float = DEFAULT_PROMPT_TIMEOUT
+    url: str = ""
+    cafile: str = ""
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT
+
+    @property
+    def kind(self) -> str:
+        """exec (a command), http (a url, served through bridge.py) or headers."""
+        return "exec" if self.command else "http" if self.url else "headers"
 
     def references(self) -> list[str]:
         refs = list(self.secrets.values())
@@ -109,6 +129,22 @@ def _str_map(raw, where: str) -> dict[str, str]:
     return dict(raw)
 
 
+def _seconds(raw: dict, key: str, default: float, where: str) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise ConfigError(f"{where}.{key} must be a positive number of seconds")
+    return float(value)
+
+
+def _config_relative_path(config_path: Path, value: str) -> str:
+    """%VAR% / $VAR expanded; a relative path against the config file's directory, never
+    the current directory (that of the MCP client, where a file could be planted)."""
+    if not value:
+        return ""
+    expanded = Path(os.path.expandvars(value))
+    return str(expanded if expanded.is_absolute() else config_path.parent / expanded)
+
+
 def load(path: Path | None = None) -> Config:
     path = Path(path) if path else default_path()
     try:
@@ -150,17 +186,34 @@ def load(path: Path | None = None) -> Config:
         lazy = raw.get("lazy", False)
         if not isinstance(lazy, bool):
             raise ConfigError(f"{where}.lazy must be true or false")
-        timeout = raw.get("prompt_timeout", DEFAULT_PROMPT_TIMEOUT)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
-            raise ConfigError(f"{where}.prompt_timeout must be a positive number of seconds")
+        timeout = _seconds(raw, "prompt_timeout", DEFAULT_PROMPT_TIMEOUT, where)
+        request_timeout = _seconds(raw, "request_timeout", DEFAULT_REQUEST_TIMEOUT, where)
+        url = raw.get("url", "")
+        cafile = raw.get("cafile", "")
+        if not isinstance(url, str) or not isinstance(cafile, str):
+            raise ConfigError(f"{where}.url and {where}.cafile must be strings")
+        if url:
+            if command:
+                raise ConfigError(f"{where} has either a command or a url, not both")
+            if not url.lower().startswith("https://"):
+                raise ConfigError(f"{where}.url must be https:// - the headers carry secrets")
+            if not cafile:
+                raise ConfigError(f"{where}.cafile is required with a url - "
+                                  "the one certificate file the bridge trusts")
+            if not raw.get("headers"):
+                raise ConfigError(f"{where} needs headers with a url - they carry its secrets")
+            if raw.get("secrets"):
+                raise ConfigError(f"{where}.secrets apply to a command; use headers with a url")
+        elif cafile:
+            raise ConfigError(f"{where}.cafile needs a url")
         t = Target(name, profile, prompt, tuple(command), _str_map(raw.get("env"), f"{where}.env"),
                    _str_map(raw.get("secrets"), f"{where}.secrets"),
                    _str_map(raw.get("headers"), f"{where}.headers"), float(grace), lazy,
-                   float(timeout))
+                   timeout, url, _config_relative_path(path, cafile), request_timeout)
         if not t.command and not t.headers:
             raise ConfigError(f"{where} needs a command (for exec) or headers (for headers)")
-        if t.lazy and not t.command:
-            raise ConfigError(f"{where}.lazy needs a command - it applies to exec of an MCP server")
+        if t.lazy and not (t.command or t.url):
+            raise ConfigError(f"{where}.lazy needs a command or a url - it applies to MCP servers")
         for env_name, ref in t.secrets.items():
             if not ref.startswith("op://"):
                 raise ConfigError(f"{where}.secrets.{env_name} must be an op:// reference")

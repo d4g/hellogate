@@ -76,14 +76,25 @@ def cmd_enroll(conf: cfg.Config, args) -> int:
     return 0
 
 
-def cmd_exec(conf: cfg.Config, args) -> int:
-    target = conf.target(args.target)
-    if not target.command:
-        raise HellogateError(f"target {target.name!r} has no command")
+def server_argv(target: cfg.Target, extra: list[str]) -> list[str]:
+    """What runs as the target's server: its command, or for an HTTP target the bridge."""
+    if target.kind == "http":
+        if extra:
+            raise HellogateError(f"target {target.name!r} has a url - it takes no extra arguments")
+        from . import bridge
+        return bridge.command(target)
+    if target.kind != "exec":
+        raise HellogateError(f"target {target.name!r} has no command or url")
     exe = find_program(target.command[0])
     if not exe:
         raise HellogateError(f"{target.command[0]!r} not found on PATH "
                              f"(the current directory and relative paths are never searched)")
+    return [exe, *target.command[1:], *extra]
+
+
+def cmd_exec(conf: cfg.Config, args) -> int:
+    target = conf.target(args.target)
+    argv = server_argv(target, args.args)
 
     from .caller import StdinRelay, still_there
 
@@ -93,8 +104,7 @@ def cmd_exec(conf: cfg.Config, args) -> int:
         relay = StdinRelay()
         env = _child_env(conf, target)
         # stdout/stderr are inherited; stdin is relayed (see caller.py).
-        proc = subprocess.Popen([exe, *target.command[1:], *args.args], env=env,
-                                stdin=subprocess.PIPE)
+        proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE)
         _bind(proc)  # first: if this process is ended from now on, the target goes with it
         env.clear()
         relay.attach(proc.stdin)
@@ -102,7 +112,7 @@ def cmd_exec(conf: cfg.Config, args) -> int:
         return _wait(proc)
 
     if target.lazy:
-        return _exec_lazy(conf, target, exe, args)
+        return _exec_lazy(conf, target, argv, args)
 
     relay = StdinRelay()  # starts reading at once; see caller.py
     present, why = still_there(target.grace, relay)
@@ -177,6 +187,9 @@ def _child_env(conf: cfg.Config, target: cfg.Target) -> dict[str, str]:
     # Plain (non-secret) values may reference the environment: %USERPROFILE%, $HOME.
     env.update({k: os.path.expandvars(v) for k, v in target.env.items()})
     env.update(secret_env(target, values))
+    if target.kind == "http":
+        from .bridge import HEADERS_ENV
+        env[HEADERS_ENV] = json.dumps(render_headers(target, values))
     values.clear()
     return env
 
@@ -188,12 +201,21 @@ def _bind(proc: subprocess.Popen) -> None:
             "it may outlive hellogate if hellogate is killed")
 
 
-def _exec_lazy(conf: cfg.Config, target: cfg.Target, exe: str, args) -> int:
+def cache_fingerprint(target: cfg.Target, argv: list[str]) -> str:
+    """The lazy cache key: of the command for an exec target; for an HTTP target of the
+    bridge's arguments and the certificate file, not of the interpreter that runs it."""
+    from . import lazy
+    if target.kind == "http":
+        from . import bridge
+        return lazy.fingerprint(bridge.identity(target), target.env, files=[target.cafile])
+    return lazy.fingerprint(argv, target.env)
+
+
+def _exec_lazy(conf: cfg.Config, target: cfg.Target, argv: list[str], args) -> int:
     from . import lazy
     from .caller import parent_gone
 
-    argv = [exe, *target.command[1:], *args.args]
-    fp = lazy.fingerprint(argv, target.env)
+    fp = cache_fingerprint(target, argv)
     path = lazy.cache_path(target.name)
 
     def start(abort):
@@ -243,8 +265,12 @@ def cmd_check(conf: cfg.Config, args) -> int:
         say(f"profile {p.name}: key {'ok' if key else 'MISSING'}, "
             f"sealed {'ok' if blob else 'MISSING'} ({p.sealed})")
     for t in conf.targets.values():
-        mode = ("exec, lazy" if t.lazy else "exec") if t.command else "headers"
+        mode = f"{t.kind}, lazy" if t.lazy else t.kind
         where = ""
+        if t.kind == "http":
+            has_ca = Path(t.cafile).is_file()
+            ok &= has_ca
+            where = f", url {t.url}, cafile {t.cafile}{'' if has_ca else ' NOT FOUND'}"
         if t.command:
             exe = find_program(t.command[0])
             ok &= exe is not None

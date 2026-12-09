@@ -78,12 +78,12 @@ def cmd_enroll(conf: cfg.Config, args) -> int:
 
 def server_argv(target: cfg.Target, extra: list[str]) -> list[str]:
     """What runs as the target's server: its command, or for an HTTP target the bridge."""
-    if target.url:
+    if target.kind == "http":
         if extra:
             raise HellogateError(f"target {target.name!r} has a url - it takes no extra arguments")
         from . import bridge
         return bridge.command(target)
-    if not target.command:
+    if target.kind != "exec":
         raise HellogateError(f"target {target.name!r} has no command or url")
     exe = find_program(target.command[0])
     if not exe:
@@ -187,7 +187,7 @@ def _child_env(conf: cfg.Config, target: cfg.Target) -> dict[str, str]:
     # Plain (non-secret) values may reference the environment: %USERPROFILE%, $HOME.
     env.update({k: os.path.expandvars(v) for k, v in target.env.items()})
     env.update(secret_env(target, values))
-    if target.url:
+    if target.kind == "http":
         from .bridge import HEADERS_ENV
         env[HEADERS_ENV] = json.dumps(render_headers(target, values))
     values.clear()
@@ -201,11 +201,21 @@ def _bind(proc: subprocess.Popen) -> None:
             "it may outlive hellogate if hellogate is killed")
 
 
+def cache_fingerprint(target: cfg.Target, argv: list[str]) -> str:
+    """The lazy cache key: of the command for an exec target; for an HTTP target of the
+    bridge's arguments and the certificate file, not of the interpreter that runs it."""
+    from . import lazy
+    if target.kind == "http":
+        from . import bridge
+        return lazy.fingerprint(bridge.identity(target), target.env, files=[target.cafile])
+    return lazy.fingerprint(argv, target.env)
+
+
 def _exec_lazy(conf: cfg.Config, target: cfg.Target, argv: list[str], args) -> int:
     from . import lazy
     from .caller import parent_gone
 
-    fp = lazy.fingerprint(argv, target.env, files=[target.cafile] if target.url else [])
+    fp = cache_fingerprint(target, argv)
     path = lazy.cache_path(target.name)
 
     def start(abort):
@@ -255,10 +265,9 @@ def cmd_check(conf: cfg.Config, args) -> int:
         say(f"profile {p.name}: key {'ok' if key else 'MISSING'}, "
             f"sealed {'ok' if blob else 'MISSING'} ({p.sealed})")
     for t in conf.targets.values():
-        kind = "exec" if t.command else "http" if t.url else "headers"
-        mode = f"{kind}, lazy" if t.lazy else kind
+        mode = f"{t.kind}, lazy" if t.lazy else t.kind
         where = ""
-        if t.url:
+        if t.kind == "http":
             has_ca = Path(t.cafile).is_file()
             ok &= has_ca
             where = f", url {t.url}, cafile {t.cafile}{'' if has_ca else ' NOT FOUND'}"

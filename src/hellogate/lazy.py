@@ -54,7 +54,7 @@ import queue
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .errors import HellogateError
@@ -97,7 +97,7 @@ def _stamp(path: str) -> list[int] | None:
         return None
 
 
-def fingerprint(argv: list[str], env: dict[str, str], files: list[str] = ()) -> str:
+def fingerprint(argv: list[str], env: dict[str, str], files: Sequence[str] = ()) -> str:
     """What the server's self-description depends on, secrets excluded.
 
     `files` are further files whose size and mtime count, such as an HTTP

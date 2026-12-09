@@ -27,11 +27,18 @@ MAX_ANSWER = 32 * 1024 * 1024
 META_VERSION = "io.modelcontextprotocol/protocolVersion"
 
 
+def identity(target) -> list[str]:
+    """The bridge's module and arguments for an HTTP target, without the interpreter:
+    what its lazy cache depends on. A new pin runs another python.exe, and that must
+    not empty the cache."""
+    return ["hellogate.bridge", "--url", target.url, "--cafile", target.cafile,
+            "--timeout", f"{target.request_timeout:g}"]
+
+
 def command(target) -> list[str]:
     """The bridge as an HTTP target's server: this interpreter by absolute path, isolated
     mode, list arguments only. No secret is on it; the headers go in HEADERS_ENV."""
-    return [sys.executable, "-I", "-m", "hellogate.bridge", "--url", target.url,
-            "--cafile", target.cafile, "--timeout", f"{target.request_timeout:g}"]
+    return [sys.executable, "-I", "-m", *identity(target)]
 
 
 def _header_value(text: str) -> str:
@@ -66,7 +73,13 @@ class Bridge:
         return h
 
     def handle(self, line: bytes) -> None:
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            msg = None
+        if not isinstance(msg, dict):  # not one JSON-RPC object: nothing to send
+            self.write(self.error({}, "invalid", "the line is not a JSON-RPC message object"))
+            return
         try:
             got = self.post(line, msg)
         except ssl.SSLError as e:  # an OSError too: catch it first
@@ -99,12 +112,13 @@ class Bridge:
         """What to write for an HTTP answer; None for nothing (a notification's 202)."""
         if len(body) > MAX_ANSWER:
             return self.error(msg, "too-large", f"the answer is larger than {MAX_ANSWER} bytes")
-        if body and ctype.split(";")[0].strip().lower() == "application/json":
+        media = ctype.split(";")[0].strip().lower()
+        if body and media == "application/json":
             try:
                 return json.loads(body)  # passed on whatever the status: errors come as JSON too
             except ValueError:
                 return self.error(msg, "http", f"HTTP {status} with a body that is not JSON")
-        if ctype.split(";")[0].strip().lower() == "text/event-stream":
+        if media == "text/event-stream":
             return self.error(msg, "http", "the server answered with text/event-stream (SSE), "
                                            "which the bridge does not support")
         if 200 <= status < 300 and not body:

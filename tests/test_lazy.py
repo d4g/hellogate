@@ -388,7 +388,6 @@ def test_modern_cancelled_listen_is_not_forwarded(tmp_path):
 def test_http_target_cache_depends_on_url_certificate_and_request_timeout(tmp_path):
     import dataclasses
     import os
-    from hellogate import bridge
     from hellogate.config import Target
     pem = tmp_path / "api.pem"
     pem.write_text("one")
@@ -396,7 +395,8 @@ def test_http_target_cache_depends_on_url_certificate_and_request_timeout(tmp_pa
                cafile=str(pem))
 
     def fp(target):
-        return lazy.fingerprint(bridge.command(target), {}, files=[target.cafile])
+        from hellogate import cli
+        return cli.cache_fingerprint(target, cli.server_argv(target, []))
 
     first = fp(t)
     assert fp(t) == first
@@ -405,3 +405,19 @@ def test_http_target_cache_depends_on_url_certificate_and_request_timeout(tmp_pa
     pem.write_text("two, longer")
     os.utime(pem, ns=(1, 1))
     assert fp(t) != first
+
+
+def test_http_target_cache_survives_a_new_interpreter(tmp_path, monkeypatch):
+    """A new pin runs hellogate from another environment: another python.exe."""
+    from hellogate import cli
+    from hellogate.config import Target
+    pem = tmp_path / "api.pem"
+    pem.write_text("one")
+    t = Target("api", "lab", "p", headers={"H": "{op://v/i/f}"}, url="https://a.example/mcp",
+               cafile=str(pem))
+    first = cli.cache_fingerprint(t, cli.server_argv(t, []))
+    other = tmp_path / "other-env" / "python.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"not the same interpreter")
+    monkeypatch.setattr(sys, "executable", str(other))
+    assert cli.cache_fingerprint(t, cli.server_argv(t, [])) == first

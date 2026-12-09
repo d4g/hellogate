@@ -63,13 +63,20 @@ def server():
     httpd.shutdown()
 
 
+def bridge_argv(url, cafile=DATA / "server-cert.pem", timeout=10):
+    """The bridge's command line exactly as the unlock child builds it."""
+    from hellogate import bridge
+    from hellogate.config import Target
+    return bridge.command(Target("t", "lab", "p", headers={"Authorization": "{op://v/i/f}"},
+                                 url=url, cafile=str(cafile), request_timeout=float(timeout)))
+
+
 def run_bridge(url, lines, cafile=DATA / "server-cert.pem", timeout=10, headers=None):
     env = {"HELLOGATE_HEADERS": json.dumps(headers or {"Authorization": TOKEN})}
     import os
     env.update({k: v for k, v in os.environ.items() if k in ("SYSTEMROOT", "PATH", "TEMP", "TMP")})
     proc = subprocess.run(
-        [sys.executable, "-I", "-m", "hellogate.bridge", "--url", url, "--cafile", str(cafile),
-         "--timeout", str(timeout)],
+        bridge_argv(url, cafile, timeout),
         input="".join(json.dumps(m) + "\n" for m in lines), capture_output=True, text=True,
         env=env, timeout=60)
     out = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -240,3 +247,17 @@ def test_the_query_of_the_url_is_kept(server):
 
     assert out[0]["id"] == 15
     assert server.paths == ["/mcp?tenant=a"]
+
+
+def test_a_line_that_is_not_a_json_rpc_object_still_gets_an_answer(server):
+    import os
+    env = {"HELLOGATE_HEADERS": json.dumps({"Authorization": TOKEN})}
+    env.update({k: v for k, v in os.environ.items() if k in ("SYSTEMROOT", "PATH", "TEMP", "TMP")})
+    proc = subprocess.run(bridge_argv(server.url), input="not json\n[1, 2]\n", capture_output=True,
+                          text=True, env=env, timeout=60)
+    out = [json.loads(line) for line in proc.stdout.splitlines()]
+
+    assert [a["id"] for a in out] == [None, None]
+    assert {a["error"]["data"]["reason"] for a in out} == {"invalid"}
+    assert server.requests == []
+    assert "Traceback" not in proc.stderr

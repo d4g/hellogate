@@ -55,7 +55,9 @@ prompt text is shown, and every decrypt asks for a gesture.
   only `https`, follows no redirect, and refuses answers above 32 MiB. It speaks the
   stateless transport only: no `Mcp-Session-Id`, no SSE answers. Anything it cannot pass
   on becomes a JSON-RPC error (code `-32000`) whose `data.reason` is `unreachable`,
-  `timeout`, `tls`, `unauthorized`, `http`, `too-large`, `invalid` (the line was not a JSON-RPC object) or `error`; header values never appear in it.
+  `timeout`, `tls`, `unauthorized`, `http`, `too-large`, `invalid` (the line was not a
+  JSON-RPC object) or `error`; header values never appear in these errors of the bridge's
+  own. A JSON answer of the server, errors included, is passed on as the server wrote it.
 - **No secret cache.** Every start costs one gesture and one 1Password read.
 - **Lazy MCP servers** (`lazy = true`): an MCP client starts every server when a session
   opens, but most sessions never call a tool. A lazy target does not start its command

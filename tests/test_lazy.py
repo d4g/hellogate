@@ -5,11 +5,12 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
 from hellogate import lazy
-from hellogate.errors import HelloCancelled
+from hellogate.errors import CallerCancelled, HelloCancelled, PromptBusy, PromptTimeout, SessionLocked
 
 FAKE_SERVER = r'''
 import json, os, sys
@@ -90,19 +91,26 @@ class Harness:
         script = tmp_path / "fake_server.py"
         script.write_text(FAKE_SERVER, encoding="utf-8")
 
-        def unlock():
-            self.unlocks += 1
-            if self.errors:
-                raise self.errors.pop(0)
-            return {**os.environ, "TOKEN": "s3cret", "TOOL": tool}
+        self.aborts: list[threading.Event] = []
 
-        def spawn(env):
-            return subprocess.Popen([sys.executable, str(script)], env=env,
+        def start(abort):
+            """Stands in for the supervisor: an error, a wait for the caller to give up, or the server."""
+            self.unlocks += 1
+            self.aborts.append(abort)
+            if self.errors:
+                err = self.errors.pop(0)
+                if err == "pending":  # the gesture never comes; only the caller giving up ends it
+                    if not abort.wait(10):
+                        raise AssertionError("abort was never set")
+                    raise CallerCancelled("the caller gave up")
+                raise err
+            return subprocess.Popen([sys.executable, str(script)],
+                                    env={**os.environ, "TOKEN": "s3cret", "TOOL": tool},
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
         self.proxy = lazy.LazyProxy(os.fdopen(r, "rb"), self.out, cache,
                                     lambda e: self.saved.append(json.loads(json.dumps(e))),
-                                    unlock, spawn, lambda eof: grace_ok and not eof.wait(0.3))
+                                    start, lambda eof: grace_ok and not eof.wait(0.3))
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -186,6 +194,60 @@ def test_cancelled_gesture_fails_the_call_and_the_next_one_asks_again(tmp_path):
     assert h.out.next()["result"]["content"][0]["text"] == "s3cret"
     h.close()
     assert h.unlocks == 2
+
+
+@pytest.mark.parametrize("error, reason, words", [
+    (HelloCancelled("Windows Hello prompt was cancelled"), "cancelled", "cancelled"),
+    (PromptTimeout("no Windows Hello gesture within 90s"), "timeout", "90s"),
+    (SessionLocked("the Windows session is locked"), "locked", "locked"),
+    (PromptBusy("another Windows Hello prompt is pending, held by x"), "busy", "held by x"),
+])
+def test_failed_unlock_fails_the_call_and_the_queue_with_its_reason(tmp_path, error, reason, words):
+    h = Harness(tmp_path, cache=CACHE, unlock_errors=[error])
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}) + msg(4, "tools/call", {"name": "t1"}))
+    errs = {e["id"]: e["error"] for e in (h.out.next(), h.out.next())}
+    assert set(errs) == {3, 4}
+    for e in errs.values():
+        assert e["code"] == lazy.ERR_UNLOCK and e["data"]["reason"] == reason and words in e["message"]
+    h.send(msg(5, "tools/call", {"name": "t1"}))
+    assert h.out.next()["result"]["content"][0]["text"] == "s3cret"
+    h.close()
+    assert h.unlocks == 2
+
+
+def test_cancel_of_the_triggering_call_aborts_the_pending_unlock(tmp_path):
+    h = Harness(tmp_path, cache=CACHE, unlock_errors=["pending"])
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    assert h.out.empty_for(0.3)  # still waiting for the gesture
+    h.send(msg(None, "notifications/cancelled", {"requestId": 3}))
+    err = h.out.next()
+    assert err["id"] == 3 and err["error"]["data"]["reason"] == "caller"
+    h.send(msg(4, "tools/call", {"name": "t1"}))
+    assert h.out.next()["result"]["content"][0]["text"] == "s3cret"
+    h.close()
+    assert h.unlocks == 2
+
+
+def test_cancel_of_another_call_does_not_abort_the_unlock(tmp_path):
+    h = Harness(tmp_path, cache=CACHE, unlock_errors=["pending"])
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    h.send(msg(None, "notifications/cancelled", {"requestId": 99}))
+    time.sleep(0.3)
+    assert not h.aborts[0].is_set()
+    h.client.close()  # EOF ends it
+    h.thread.join(10)
+
+
+def test_caller_leaving_aborts_the_pending_unlock(tmp_path):
+    h = Harness(tmp_path, cache=CACHE, unlock_errors=["pending"])
+    handshake(h)
+    h.send(msg(3, "tools/call", {"name": "t1"}))
+    assert h.out.empty_for(0.3)
+    assert h.close() == 0
+    assert h.aborts[0].is_set()
 
 
 def test_stale_tool_list_is_refreshed_and_announced(tmp_path):

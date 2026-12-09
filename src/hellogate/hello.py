@@ -20,7 +20,8 @@ import struct
 import subprocess
 import sys
 
-from .errors import HelloCancelled, HelloError, HelloKeyMissing
+from . import holder, supervisor
+from .errors import HelloCancelled, HelloError, HelloKeyMissing, PromptBusy, SessionLocked
 
 PROVIDER = "Microsoft Passport Key Storage Provider"
 
@@ -87,7 +88,7 @@ def _buf(data: bytes):
 
 
 PROMPT_MUTEX = "Local\\hellogate-hello-prompt"
-PROMPT_WAIT_MS = 120_000
+PROMPT_WAIT_MS = supervisor.PROMPT_WAIT_S * 1000
 WAIT_OBJECT_0, WAIT_ABANDONED, WAIT_TIMEOUT = 0x0, 0x80, 0x102
 
 
@@ -114,12 +115,69 @@ class _PromptLock:
         r = k32.WaitForSingleObject(self._h, PROMPT_WAIT_MS)
         if r not in (WAIT_OBJECT_0, WAIT_ABANDONED):  # abandoned = previous holder died: ours now
             k32.CloseHandle(self._h)
-            raise HelloError("timed out waiting for another Windows Hello prompt to finish")
+            h = holder.current()
+            who = f", held by {holder.describe(h)}; `hellogate status` shows how to end it" if h else ""
+            raise PromptBusy(f"another Windows Hello prompt is pending{who} - call again later")
+        holder.take(holder.TARGET)
         return self
 
     def __exit__(self, *exc):
+        holder.release()
         self._k32.ReleaseMutex(self._h)
         self._k32.CloseHandle(self._h)
+
+
+WTS_CURRENT_SERVER_HANDLE = 0
+WTS_CURRENT_SESSION = 0xFFFFFFFF
+WTSSessionInfoEx = 25
+WTS_SESSIONSTATE_LOCK = 0
+
+
+class _WTSINFOEX_LEVEL1(ctypes.Structure):
+    _fields_ = [("SessionId", wt.ULONG), ("SessionState", ctypes.c_int),
+                ("SessionFlags", wt.LONG),
+                ("WinStationName", wt.WCHAR * 33), ("UserName", wt.WCHAR * 21),
+                ("DomainName", wt.WCHAR * 18),
+                ("LogonTime", ctypes.c_longlong), ("ConnectTime", ctypes.c_longlong),
+                ("DisconnectTime", ctypes.c_longlong), ("LastInputTime", ctypes.c_longlong),
+                ("CurrentTime", ctypes.c_longlong),
+                ("IncomingBytes", wt.DWORD), ("OutgoingBytes", wt.DWORD),
+                ("IncomingFrames", wt.DWORD), ("OutgoingFrames", wt.DWORD),
+                ("IncomingCompressedBytes", wt.DWORD), ("OutgoingCompressedBytes", wt.DWORD)]
+
+
+class _WTSINFOEX(ctypes.Structure):
+    _fields_ = [("Level", wt.DWORD), ("Data", _WTSINFOEX_LEVEL1)]
+
+
+def session_locked() -> bool:
+    """True if this process's Windows session is locked; False if unlocked or unknown.
+
+    WTSQuerySessionInformationW(WTSSessionInfoEx) gives WTSINFOEXW level 1 with
+    SessionFlags WTS_SESSIONSTATE_LOCK (0), _UNLOCK (1) or _UNKNOWN (-1)
+    (learn.microsoft.com, wtsapi32 "WTSINFOEX_LEVEL1_W"). Unknown counts as
+    unlocked: the deadline still bounds the wait, and refusing on a guess would
+    lock the user out.
+    """
+    if sys.platform != "win32":
+        return False
+    wts = ctypes.WinDLL("wtsapi32.dll")
+    wts.WTSQuerySessionInformationW.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_int,
+                                                ctypes.POINTER(ctypes.c_void_p),
+                                                ctypes.POINTER(wt.DWORD)]
+    wts.WTSQuerySessionInformationW.restype = wt.BOOL
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    buf, size = ctypes.c_void_p(), wt.DWORD()
+    if not wts.WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                           WTSSessionInfoEx, ctypes.byref(buf), ctypes.byref(size)):
+        return False
+    try:
+        if size.value < ctypes.sizeof(_WTSINFOEX):
+            return False
+        info = ctypes.cast(buf, ctypes.POINTER(_WTSINFOEX)).contents
+        return info.Level == 1 and info.Data.SessionFlags == WTS_SESSIONSTATE_LOCK
+    finally:
+        wts.WTSFreeMemory(buf)
 
 
 def _user_sid() -> str:
@@ -233,9 +291,15 @@ class WindowsHello:
             hk = self._open(hp, key_name, silent=False)
             try:
                 self._set(hk, "PinCacheIsGestureRequired", struct.pack("<I", 1))
+                if session_locked():  # before the wait: refuse at once, not after 120 s
+                    raise SessionLocked()
                 with _PromptLock():
+                    # Checked again after the wait: the session may have locked meanwhile.
+                    if session_locked():
+                        raise SessionLocked()
                     # Window handle taken after the wait: by then a different window may be in front.
                     self._set_ui(hk, prompt)
+                    supervisor.report(supervisor.PROMPTING)  # the deadline starts now
                     return self._crypt(self._nc.NCryptDecrypt, hk, data, "NCryptDecrypt")
             finally:
                 self._nc.NCryptFreeObject(hk)

@@ -65,8 +65,10 @@ prompt text is shown, and every decrypt asks for a gesture.
   keyed by the command, the executable's size and mtime, and the non-secret `env`. After
   unlocking, every list served from the cache is re-read; a changed one rewrites the
   cache and is announced with the matching `list_changed` notification. With no usable
-  cache the opening message unlocks at once and fills it. A cancelled gesture fails that
-  request, and those queued behind it, with a JSON-RPC error; the next request asks again.
+  cache the opening message unlocks at once and fills it. A failed unlock fails that
+  request, and those queued behind it, with a JSON-RPC error (code `-32000`) whose
+  `data.reason` is `cancelled`, `timeout`, `locked`, `caller`, `busy` or `error`; the next request
+  asks again.
 - **Only callers that stay get a prompt.** Some clients start a server and drop it again
   at once. The Claude Code VS Code extension does this on every window load: an extra,
   channel-less process fills a config cache and closes the server's stdin after about
@@ -75,6 +77,23 @@ prompt text is shown, and every decrypt asks for a gesture.
   the buffered bytes to the child and relays the rest.
 - **One prompt at a time.** A named mutex serialises prompts across hellogate processes,
   so several servers starting together ask one after another, each with its own text.
+  The process that holds it records target, PID and start time (never a secret) in
+  `%LOCALAPPDATA%\hellogate\prompt-holder.json`; `hellogate status` reads it, and a
+  hellogate that gives up waiting names the holder.
+- **No prompt waits forever.** `NCryptDecrypt` cannot be cancelled, and the Windows Hello
+  dialog sometimes never appears (seen with a broker process that shows no window, and
+  with no broker at all). So `exec` and `headers` never ask in the process that talks to
+  the caller: they start hellogate again as an *unlock child*, which does the gesture,
+  the 1Password read and the hand-over exactly as described above, with the inherited
+  stdio. The child reports only its state (`prompting`, `unlocked`) on a separate
+  inherited pipe; no secret passes through the supervising process. When no gesture
+  comes within `prompt_timeout` seconds (default 90) of `prompting`, or the caller gives
+  up (parent gone; stdin EOF where `grace` > 0 counts it as leaving; for lazy targets also
+  a `notifications/cancelled` for the triggering request), the child is ended. On a
+  timeout hellogate first notes whether a `CredentialUIBroker` process exists: running
+  means the dialog may be hidden behind other windows, absent means it was never shown. Windows releases the mutex as abandoned, and
+  the next prompt can come. The child also refuses at once, without a prompt, when the
+  Windows session is locked.
 
 ## Threat model — read this before relying on it
 
@@ -154,6 +173,7 @@ env     = { HOMEASSISTANT_URL = "http://192.168.1.10:8123", READ_ONLY_MODE = "tr
 secrets = { HOMEASSISTANT_TOKEN = "op://Agent/Home Assistant/password" }
 # grace = 1.5                          # seconds; skip the prompt if the caller left by then (0 = off)
 # lazy  = true                         # MCP server: no prompt until first use (see How it works)
+# prompt_timeout = 90                  # seconds for the gesture, then give up (> 0; no "forever")
 # env values (not secrets) expand %VAR% / $VAR, e.g. HA_MCP_CONFIG_DIR = "%USERPROFILE%\\.ha-mcp-write"
 # command[0] is a bare name looked up in absolute PATH entries, or an absolute path.
 # The current directory is never searched: a planted ha-mcp.cmd there would get the secrets.
@@ -169,6 +189,7 @@ headers = { Authorization = "Bearer {op://Agent/Home Assistant/mcp_token}" }
 ```powershell
 hellogate enroll homelab      # paste the service account token; one prompt creates the key
 hellogate check               # validate config and enrolment, no prompt
+hellogate status              # who holds the Hello prompt, is a dialog process running; no prompt
 hellogate exec ha-mcp         # one prompt, then run the command
 hellogate headers ha-builtin  # one prompt, then print {"Authorization": "Bearer ..."}
 hellogate forget homelab      # delete the key and the sealed token
@@ -191,7 +212,11 @@ Claude Code `.mcp.json`:
 
 hellogate writes its own messages to stderr only. stdout belongs to the wrapped program
 (`exec`) or to the header JSON (`headers`). Exit codes: the child's code for `exec`, `2`
-for configuration and secret errors, `3` when the Hello prompt is cancelled.
+for configuration and secret errors, `3` when the Hello prompt is cancelled, `4` when no
+gesture came within `prompt_timeout`, `5` when the session is locked (no prompt shown),
+`6` when the caller went away during the prompt, `7` when another hellogate's prompt
+held the prompt mutex for the whole wait (the message names it). `status` also writes to
+stderr.
 
 ## Service account setup
 

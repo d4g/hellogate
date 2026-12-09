@@ -13,6 +13,7 @@
     secrets = { NAME = "op://vault/item/field" }  # resolved per start
     grace   = 1.5                                 # exec: skip the prompt if the caller left by then
     lazy    = false                               # exec, MCP servers: unseal on first use (lazy.py)
+    prompt_timeout = 90                           # seconds for the gesture, then give up (supervisor.py)
     # header targets (e.g. Claude Code headersHelper):
     headers = { Authorization = "Bearer {op://vault/item/field}" }
 
@@ -35,6 +36,9 @@ REF = re.compile(r"\{(op://[^{}]+)\}")
 # exec waits this long before prompting and skips the prompt if the caller has
 # already gone (see caller.py). 0 disables the check.
 DEFAULT_GRACE = 1.5
+# Seconds a Windows Hello prompt may stay unanswered before hellogate gives up
+# and ends the unlock child (see supervisor.py). Must be positive: there is no "wait forever".
+DEFAULT_PROMPT_TIMEOUT = 90.0
 NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 KEY_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -57,6 +61,7 @@ class Target:
     headers: dict[str, str] = field(default_factory=dict)
     grace: float = DEFAULT_GRACE
     lazy: bool = False
+    prompt_timeout: float = DEFAULT_PROMPT_TIMEOUT
 
     def references(self) -> list[str]:
         refs = list(self.secrets.values())
@@ -145,9 +150,13 @@ def load(path: Path | None = None) -> Config:
         lazy = raw.get("lazy", False)
         if not isinstance(lazy, bool):
             raise ConfigError(f"{where}.lazy must be true or false")
+        timeout = raw.get("prompt_timeout", DEFAULT_PROMPT_TIMEOUT)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ConfigError(f"{where}.prompt_timeout must be a positive number of seconds")
         t = Target(name, profile, prompt, tuple(command), _str_map(raw.get("env"), f"{where}.env"),
                    _str_map(raw.get("secrets"), f"{where}.secrets"),
-                   _str_map(raw.get("headers"), f"{where}.headers"), float(grace), lazy)
+                   _str_map(raw.get("headers"), f"{where}.headers"), float(grace), lazy,
+                   float(timeout))
         if not t.command and not t.headers:
             raise ConfigError(f"{where} needs a command (for exec) or headers (for headers)")
         if t.lazy and not t.command:

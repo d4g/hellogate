@@ -37,8 +37,12 @@ Without a usable cache the opening message (`server/discover` or
 `initialize`) unlocks immediately and the cache fills from the real answers,
 behind the same grace-period check as plain exec.
 
-A cancelled gesture fails the triggering request, and every request already
-queued behind it, with a JSON-RPC error; the next request asks again.
+A failed unlock (gesture cancelled, no gesture within the deadline, session
+locked, caller gone) fails the triggering request, and every request already
+queued behind it, with a JSON-RPC error whose `data.reason` names the outcome;
+the next request asks again. While the unlock is pending, a
+`notifications/cancelled` for the triggering request or the client's EOF
+aborts it (supervisor.py ends the unlock child).
 """
 from __future__ import annotations
 
@@ -53,7 +57,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
-from .errors import HelloCancelled, HellogateError
+from .errors import HellogateError
 
 LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
 DISCOVER = "server/discover"
@@ -127,20 +131,22 @@ def _key(version, method: str) -> str:
 class LazyProxy:
     """One client connection on `inp`/`out`; the real server is started by `spawn`.
 
-    unlock()      -> environment for the child (one gesture); raises HelloCancelled
-    spawn(env)    -> Popen with stdin and stdout as pipes
+    start(abort)  -> the running server, Popen with stdin and stdout as pipes (one
+                     gesture, see supervisor.py); raises HellogateError, HelloCancelled
+                     and its siblings; must give up soon after `abort` is set
     save(entries) -> persist the cache
     caller_present(eof) -> grace-period check, used only when there is no cache
     """
 
     def __init__(self, inp, out, cache: dict | None, save: Callable[[dict], None],
-                 unlock: Callable[[], dict], spawn: Callable[[dict], subprocess.Popen],
+                 start: Callable[[threading.Event], subprocess.Popen],
                  caller_present: Callable[[threading.Event], bool]) -> None:
         self.out = out
         self.entries = dict(cache or {})
         self.save = save
-        self.unlock = unlock
-        self.spawn = spawn
+        self.start = start
+        self.abort: threading.Event | None = None  # set while an unlock is pending
+        self.trigger = None                        # id of the request that started it
         self.caller_present = caller_present
         self.child: subprocess.Popen | None = None
         self.q: queue.Queue = queue.Queue()
@@ -163,11 +169,28 @@ class LazyProxy:
     def _read(self, inp) -> None:
         try:
             while line := inp.readline():
+                self._watch(line)
                 self.q.put(line)
         except (OSError, ValueError):
             pass
         self.eof.set()
+        if self.abort is not None:
+            self.abort.set()
         self.q.put(None)
+
+    def _watch(self, line: bytes) -> None:
+        """Abort a pending unlock when the client cancels the request that started it."""
+        abort = self.abort
+        if abort is None or b"notifications/cancelled" not in line:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return
+        if (isinstance(msg, dict) and msg.get("method") == "notifications/cancelled"
+                and (msg.get("params") or {}).get("requestId") == self.trigger
+                and self.trigger is not None):
+            abort.set()
 
     def _emit(self, obj: dict) -> None:
         data = json.dumps(obj, separators=(",", ":")).encode() + b"\n"
@@ -178,8 +201,9 @@ class LazyProxy:
     def _reply(self, mid, result: dict) -> None:
         self._emit({"jsonrpc": "2.0", "id": mid, "result": result})
 
-    def _error(self, mid, text: str) -> None:
-        self._emit({"jsonrpc": "2.0", "id": mid, "error": {"code": ERR_UNLOCK, "message": text}})
+    def _error(self, mid, text: str, reason: str = "error") -> None:
+        self._emit({"jsonrpc": "2.0", "id": mid,
+                    "error": {"code": ERR_UNLOCK, "message": text, "data": {"reason": reason}}})
 
     def _to_child(self, line: bytes) -> None:
         if not line.endswith(b"\n"):
@@ -317,18 +341,19 @@ class LazyProxy:
     # -- unlocking -----------------------------------------------------------
     def _start(self, line: bytes, msg: dict | None) -> None:
         _say(f"first use ({(msg or {}).get('method') or 'unparsed message'}) - asking Windows Hello")
+        self.trigger = msg.get("id") if isinstance(msg, dict) and _is_request(msg) else None
+        self.abort = abort = threading.Event()
+        if self.eof.is_set():
+            abort.set()
         try:
-            env = self.unlock()
-        except HelloCancelled as e:
-            self._refuse(msg, f"hellogate: {e} - the server was not started; call again to retry")
-            return None
+            self.child = self.start(abort)
         except HellogateError as e:
-            self._refuse(msg, f"hellogate: {e}")
+            suffix = " - the server was not started; call again to retry" if e.reason != "error" else ""
+            self._refuse(msg, f"hellogate: {e}{suffix}", e.reason)
             return None
-        try:
-            self.child = self.spawn(env)
         finally:
-            env.clear()
+            self.abort = None
+            self.trigger = None
         self.own.clear()
         self.own_ready.clear()
         threading.Thread(target=self._pump, args=(self.child,), name="server-pump",
@@ -360,10 +385,10 @@ class LazyProxy:
             self._own(key, key.split("|", 1)[1], params or None)
         return None
 
-    def _refuse(self, msg: dict | None, text: str) -> None:
+    def _refuse(self, msg: dict | None, text: str, reason: str = "error") -> None:
         _say(text.removeprefix("hellogate: "))
         if msg is not None and _is_request(msg):
-            self._error(msg.get("id"), text)
+            self._error(msg.get("id"), text, reason)
         # Fail what is already queued, so one cancel is not followed by a prompt per call.
         held = []
         while True:
@@ -381,7 +406,7 @@ class LazyProxy:
                 queued = None
             if (isinstance(queued, dict) and _is_request(queued)
                     and queued["method"] not in ("ping", LISTEN, "initialize", DISCOVER, *LISTS)):
-                self._error(queued.get("id"), text)
+                self._error(queued.get("id"), text, reason)
             else:
                 self.q.put(line)
 

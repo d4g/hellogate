@@ -5,7 +5,7 @@ Library use:
     import hellogate
     env = hellogate.resolve("my-target")   # one Windows Hello gesture
 """
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .core import resolve  # noqa: E402
 

@@ -54,3 +54,54 @@ def test_unknown_target(write_config):
 def test_missing_file(tmp_path):
     with pytest.raises(ConfigError, match="not found"):
         cfg.load(tmp_path / "absent.toml")
+
+
+HTTP = '''
+[profiles.lab]
+
+[targets.api]
+profile = "lab"
+prompt  = "api: read token"
+url     = "https://api.example/mcp"
+cafile  = "$HG_TEST_DIR/api.pem"
+headers = { Authorization = "Bearer {op://Vault/Api/password}" }
+lazy    = true
+'''
+
+
+def test_http_target(write_config, monkeypatch, tmp_path):
+    monkeypatch.setenv("HG_TEST_DIR", str(tmp_path / "certs"))
+    api = cfg.load(write_config(HTTP)).target("api")
+    assert api.url == "https://api.example/mcp"
+    assert api.cafile == str(tmp_path / "certs" / "api.pem")
+    assert api.lazy is True
+    assert api.request_timeout == 1500.0
+    assert api.command == ()
+    assert api.references() == ["op://Vault/Api/password"]
+
+
+_H = '[targets.t]\nprofile = "lab"\nprompt = "p"\n'
+_REF = 'headers = { Authorization = "Bearer {op://v/i/f}" }\n'
+
+
+@pytest.mark.parametrize("snippet, message", [
+    (_H + 'url = "http://api.example/mcp"\ncafile = "c.pem"\n' + _REF, "must be https"),
+    (_H + 'url = "https://api.example/mcp"\n' + _REF, "cafile is required"),
+    (_H + 'url = "https://api.example/mcp"\ncafile = "c.pem"\ncommand = ["x"]\n' + _REF,
+     "either a command or a url"),
+    (_H + 'url = "https://api.example/mcp"\ncafile = "c.pem"\nsecrets = { A = "op://v/i/f" }\n',
+     "needs headers"),
+    (_H + 'url = "https://api.example/mcp"\ncafile = "c.pem"\nrequest_timeout = 0\n' + _REF,
+     "request_timeout must be a positive"),
+    (_H + 'cafile = "c.pem"\n' + _REF, "cafile needs a url"),
+])
+def test_invalid_http_targets(write_config, snippet, message):
+    with pytest.raises(ConfigError, match=message):
+        cfg.load(write_config('[profiles.lab]\n' + snippet))
+
+
+def test_a_relative_cafile_resolves_against_the_config_file_not_the_current_directory(
+        write_config, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path.parent)
+    path = write_config(HTTP.replace('"$HG_TEST_DIR/api.pem"', '"certs/api.pem"'))
+    assert cfg.load(path).target("api").cafile == str(path.parent / "certs" / "api.pem")

@@ -383,3 +383,25 @@ def test_modern_cancelled_listen_is_not_forwarded(tmp_path):
     assert h.out.next()["id"] == "c1"
     assert h.out.empty_for(0.5)
     h.close()
+
+
+def test_http_target_cache_depends_on_url_certificate_and_request_timeout(tmp_path):
+    import dataclasses
+    import os
+    from hellogate import bridge
+    from hellogate.config import Target
+    pem = tmp_path / "api.pem"
+    pem.write_text("one")
+    t = Target("api", "lab", "p", headers={"H": "{op://v/i/f}"}, url="https://a.example/mcp",
+               cafile=str(pem))
+
+    def fp(target):
+        return lazy.fingerprint(bridge.command(target), {}, files=[target.cafile])
+
+    first = fp(t)
+    assert fp(t) == first
+    assert fp(dataclasses.replace(t, url="https://b.example/mcp")) != first
+    assert fp(dataclasses.replace(t, request_timeout=60.0)) != first
+    pem.write_text("two, longer")
+    os.utime(pem, ns=(1, 1))
+    assert fp(t) != first

@@ -44,6 +44,18 @@ prompt text is shown, and every decrypt asks for a gesture.
   The child is put in a kill-on-close Job Object and dies with hellogate. `headers`
   prints a JSON object of headers, for Claude Code's `headersHelper`. The library call
   `hellogate.resolve(target)` returns the secrets to Python code in-process.
+- **HTTP MCP servers** (a target with `url`): `exec` runs hellogate's own stdio-to-HTTP
+  bridge as the server, so an HTTP server can be lazy like a stdio one. A `headersHelper`
+  instead runs on every connection, so every session start costs a gesture. The bridge
+  gets the rendered `headers` in its environment (`HELLOGATE_HEADERS`), never on its
+  command line. It sends each JSON-RPC line as one HTTPS POST on its own thread, with
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` for modern (2026-07-28+) requests,
+  and writes each JSON answer back as one line, whatever its HTTP status. It trusts only
+  the target's `cafile`, not the Windows store or any environment variable. It accepts
+  only `https`, follows no redirect, and refuses answers above 32 MiB. It speaks the
+  stateless transport only: no `Mcp-Session-Id`, no SSE answers. Anything it cannot pass
+  on becomes a JSON-RPC error (code `-32000`) whose `data.reason` is `unreachable`,
+  `timeout`, `tls`, `unauthorized`, `http`, `too-large` or `error`; header values never appear in it.
 - **No secret cache.** Every start costs one gesture and one 1Password read.
 - **Lazy MCP servers** (`lazy = true`): an MCP client starts every server when a session
   opens, but most sessions never call a tool. A lazy target does not start its command
@@ -63,7 +75,8 @@ prompt text is shown, and every decrypt asks for a gesture.
   (`%LOCALAPPDATA%\hellogate\cache\<target>.json`, entries keyed by protocol version and
   method) holds capabilities, instructions and tool schemas, never a secret; it is
   keyed by the command, the executable's size and mtime, the non-secret `env` and a
-  cache format number. The hellogate version is not part of the key, so an update keeps
+  cache format number (for an HTTP target: the URL, `request_timeout`, and the `cafile`
+  path, size and mtime). The hellogate version is not part of the key, so an update keeps
   every cache; the format number is raised when the cache layout, or the way hellogate
   answers from it, changes. (Until 0.3.0 the version was part of the key: after an
   update every lazy server wanted a gesture at once while the client opened its
@@ -143,6 +156,9 @@ prompt text is shown, and every decrypt asks for a gesture.
 - **Parent detection is shallow.** hellogate itself usually runs behind such a launcher,
   so its direct parent is the launcher rather than the client. The grace check relies
   mainly on stdin EOF; the parent check is a fallback.
+- **The bridge trusts its `cafile` completely.** Whoever can replace that file (the same
+  user) can point the bridge at a server of their own, which then receives the headers
+  with the next gesture. This is the same exposure as a changed config or `PATH`.
 - **The lazy cache is not authenticated.** It is replayed to the MCP client as the
   server's self-description, so whoever can write `%LOCALAPPDATA%\hellogate\cache` can
   change the tool descriptions and instructions the agent sees. That is the same user who
@@ -200,6 +216,15 @@ secrets = { HOMEASSISTANT_TOKEN = "op://Agent/Home Assistant/password" }
 profile = "homelab"
 prompt  = "Home Assistant MCP: read token from 1Password"
 headers = { Authorization = "Bearer {op://Agent/Home Assistant/mcp_token}" }
+
+[targets.tools]                        # used with: hellogate exec tools (HTTP MCP server)
+profile = "homelab"
+prompt  = "tools: read bearer token from 1Password"
+url     = "https://tools.example.internal/mcp"   # https only
+cafile  = "%USERPROFILE%\\certs\\tools.pem"   # the one certificate trusted; %VAR% / $VAR expanded
+headers = { Authorization = "Bearer {op://Agent/Tools/password}" }
+lazy    = true
+# request_timeout = 1500               # seconds per request
 ```
 
 ## Use
@@ -219,6 +244,7 @@ Claude Code `.mcp.json`:
 {
   "mcpServers": {
     "ha-mcp": { "type": "stdio", "command": "hellogate", "args": ["exec", "ha-mcp"] },
+    "tools": { "type": "stdio", "command": "hellogate", "args": ["exec", "tools"] },
     "home-assistant": {
       "type": "http",
       "url": "http://192.168.1.10:8123/api/mcp",

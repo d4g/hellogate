@@ -25,6 +25,13 @@ for step in sys.argv[1:]:
         time.sleep(float(step[6:]))
     elif step.startswith("exit="):
         sys.exit(int(step[5:]))
+    elif step.startswith("hold="):
+        from hellogate import holder
+        holder.take(step[5:])
+    elif step.startswith("raw="):  # a state line as an older child wrote it, without a pid
+        supervisor.claim()
+        supervisor._out.write(step[4:] + "\n")
+        supervisor._out.flush()
     else:
         supervisor.report(step)
 time.sleep(60)
@@ -93,6 +100,27 @@ def test_caller_giving_up_ends_the_pending_child(tmp_path):
         supervisor.start(child(f"pidfile={pidfile}", "prompting"), deadline=30, abort=abort)
     assert time.monotonic() - t0 < 5
     assert not alive(pid_of(pidfile))
+
+
+def test_caller_giving_up_closes_the_pending_dialog(tmp_path):
+    pidfile = tmp_path / "pid"
+    abort = threading.Event()
+    threading.Timer(0.5, abort.set).start()
+    asked = []
+    with pytest.raises(CallerCancelled):
+        supervisor.start(child(f"pidfile={pidfile}", "prompting"), deadline=30, abort=abort,
+                         dialog_close=lambda pid: asked.append(pid) or True)
+    assert asked == [pid_of(pidfile)]
+
+
+def test_no_dialog_is_closed_before_the_child_prompts():
+    abort = threading.Event()
+    abort.set()
+    asked = []
+    with pytest.raises(CallerCancelled):
+        supervisor.start(child(), deadline=30, abort=abort,
+                         dialog_close=lambda pid: asked.append(pid) or True)
+    assert asked == []
 
 
 TARGET = """
@@ -181,6 +209,34 @@ def test_status_without_a_holder_says_so(local_data):
     assert "no Windows Hello prompt is pending" in text and "broker process is running" in text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="creation times are read on Windows only")
+def test_timed_out_child_leaves_no_holder_record(local_data):
+    from hellogate import holder
+    with pytest.raises(PromptTimeout):
+        supervisor.start(child("hold=ha-mcp-write", "prompting"), deadline=1,
+                         broker_check=lambda: False)
+    assert not holder.record_path().exists()
+
+
+def test_ending_a_child_without_a_holder_record_writes_none(local_data):
+    from hellogate import holder
+    with pytest.raises(PromptTimeout):
+        supervisor.start(child("prompting"), deadline=1, broker_check=lambda: False)
+    assert not holder.record_path().exists()
+
+
+def test_ending_a_child_keeps_the_record_of_another_holder(local_data):
+    from hellogate import holder
+    holder.take("gitea-mcp")  # this test process holds the prompt, not the child
+    try:
+        with pytest.raises(PromptTimeout):
+            supervisor.start(child("prompting"), deadline=1, broker_check=lambda: False)
+        h = holder.current()
+        assert h is not None and h.target == "gitea-mcp" and h.pid == os.getpid()
+    finally:
+        holder.release()
+
+
 # -- another prompt holds the mutex ---------------------------------------------------
 def test_child_giving_up_on_the_mutex_names_the_holder(local_data):
     from hellogate import holder
@@ -214,6 +270,35 @@ def test_broker_is_checked_while_the_timed_out_child_still_runs(tmp_path):
         supervisor.start(child(f"pidfile={pidfile}", "prompting"), deadline=1,
                          broker_check=broker_check)
     assert seen == [True]
+
+
+def test_timeout_closes_the_dialog_of_the_unlocking_process(tmp_path):
+    pidfile = tmp_path / "pid"
+    asked = []
+
+    def dialog_close(pid):
+        asked.append((pid, alive(pid)))  # asked while the child still runs
+        return True
+
+    with pytest.raises(PromptTimeout, match="closed the Windows Hello dialog"):
+        supervisor.start(child(f"pidfile={pidfile}", "prompting"), deadline=1,
+                         broker_check=lambda: True, dialog_close=dialog_close)
+    assert asked == [(pid_of(pidfile), True)]
+
+
+def test_timeout_says_a_dialog_it_could_not_close_may_still_be_open():
+    with pytest.raises(PromptTimeout, match="may still be open - cancel it"):
+        supervisor.start(child("prompting"), deadline=1, broker_check=lambda: True,
+                         dialog_close=lambda pid: False)
+
+
+def test_a_child_that_names_no_pid_is_addressed_by_the_started_process():
+    started, asked = [], []
+    with pytest.raises(PromptTimeout):
+        supervisor.start(child("raw=prompting"), deadline=1, broker_check=lambda: False,
+                         on_spawn=lambda p: started.append(p.pid),
+                         dialog_close=lambda pid: asked.append(pid) or False)
+    assert asked == started
 
 
 def test_unlock_reported_at_the_deadline_wins_over_the_timeout():

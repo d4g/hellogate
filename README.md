@@ -62,7 +62,12 @@ prompt text is shown, and every decrypt asks for a gesture.
   server and from then on every line passes through unchanged. The cache
   (`%LOCALAPPDATA%\hellogate\cache\<target>.json`, entries keyed by protocol version and
   method) holds capabilities, instructions and tool schemas, never a secret; it is
-  keyed by the command, the executable's size and mtime, and the non-secret `env`. After
+  keyed by the command, the executable's size and mtime, the non-secret `env` and a
+  cache format number. The hellogate version is not part of the key, so an update keeps
+  every cache; the format number is raised when the cache layout, or the way hellogate
+  answers from it, changes. (Until 0.3.0 the version was part of the key: after an
+  update every lazy server wanted a gesture at once while the client opened its
+  session, and Claude Code's connect limits ran out before the gestures were done.) After
   unlocking, every list served from the cache is re-read; a changed one rewrites the
   cache and is announced with the matching `list_changed` notification. With no usable
   cache the opening message unlocks at once and fills it. A failed unlock fails that
@@ -85,15 +90,28 @@ prompt text is shown, and every decrypt asks for a gesture.
   with no broker at all). So `exec` and `headers` never ask in the process that talks to
   the caller: they start hellogate again as an *unlock child*, which does the gesture,
   the 1Password read and the hand-over exactly as described above, with the inherited
-  stdio. The child reports only its state (`prompting`, `unlocked`) on a separate
-  inherited pipe; no secret passes through the supervising process. When no gesture
-  comes within `prompt_timeout` seconds (default 90) of `prompting`, or the caller gives
-  up (parent gone; stdin EOF where `grace` > 0 counts it as leaving; for lazy targets also
-  a `notifications/cancelled` for the triggering request), the child is ended. On a
-  timeout hellogate first notes whether a `CredentialUIBroker` process exists: running
-  means the dialog may be hidden behind other windows, absent means it was never shown. Windows releases the mutex as abandoned, and
-  the next prompt can come. The child also refuses at once, without a prompt, when the
-  Windows session is locked.
+  stdio. The child reports only its state (`prompting` with its own PID, `unlocked`) on a
+  separate inherited pipe; no secret passes through the supervising process. When no
+  gesture comes within `prompt_timeout` seconds (default 90) of `prompting`, or the caller
+  gives up (parent gone; stdin EOF where `grace` > 0 counts it as leaving; for lazy
+  targets also a `notifications/cancelled` for the triggering request), the child is
+  ended. Windows releases the mutex as abandoned, and the next prompt can come. The
+  supervisor then removes the holder record of the ended child, if it still names that
+  process. The child also refuses at once, without a prompt, when the Windows session is
+  locked.
+- **The dialog belongs to hellogate and goes away with the unlock.** The dialog runs in
+  `CredentialUIBroker.exe` and does not close when the process that asked for it dies.
+  The unlock child therefore gives it an owner window of its own (1x1 pixel, centred on
+  the monitor of the foreground window, and itself owned by the foreground window), not
+  the foreground window directly: a dialog owned by the editor blocks the editor, while a
+  dialog whose owner is not linked to the foreground window never gets the focus, and
+  then Windows Hello reads a finger without accepting it. The dialog itself is not listed
+  in Alt+Tab, so the owner window is, as "hellogate - Windows Hello"; picking it hands the
+  focus on to the dialog. Before ending a child, the supervisor asks the dialog whose
+  owner belongs to that child to close, the way its own close button does
+  (`WM_SYSCOMMAND`/`SC_CLOSE`; `WM_CLOSE` is refused across the process boundary), and
+  waits up to 2 s for it to go. The timeout error says which happened: the dialog was
+  closed, a dialog may still be open (cancel it), or none was ever shown.
 
 ## Threat model — read this before relying on it
 

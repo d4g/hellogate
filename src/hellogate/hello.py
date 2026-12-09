@@ -20,7 +20,7 @@ import struct
 import subprocess
 import sys
 
-from . import holder, supervisor
+from . import holder, owner, supervisor
 from .errors import HelloCancelled, HelloError, HelloKeyMissing, PromptBusy, SessionLocked
 
 PROVIDER = "Microsoft Passport Key Storage Provider"
@@ -214,9 +214,18 @@ class WindowsHello:
     def _set(self, h: int, name: str, data: bytes) -> None:
         _check(self._nc.NCryptSetProperty(h, name, _buf(data), len(data), 0), f"set {name}")
 
-    def _set_ui(self, hk: int, prompt: str) -> None:
-        hwnd = self._user32.GetForegroundWindow()
-        if hwnd:  # parent the prompt to the active window; best effort
+    def _dialog_owner(self) -> owner.OwnerWindow:
+        """A window of this process to own the dialog, centred on the foreground window's
+        monitor (owner.py). Owned by the foreground window itself (normally VS Code), the
+        dialog blocked that window, and the supervisor could not tell which dialog was ours
+        (measured 2026-12-09)."""
+        return owner.OwnerWindow(near=self._user32.GetForegroundWindow() or 0)
+
+    def _set_prompt(self, hk: int, prompt: str, owner_hwnd: int) -> None:
+        """Set the dialog's text and owner. Without an owner window of our own, the
+        foreground window owns it, as before; best effort either way."""
+        hwnd = owner_hwnd or self._user32.GetForegroundWindow()
+        if hwnd:
             self._nc.NCryptSetProperty(hk, "HWND Handle", _buf(struct.pack("<Q", hwnd)), 8, 0)
         self._set(hk, "Use Context", (prompt + "\0").encode("utf-16-le"))
 
@@ -262,9 +271,10 @@ class WindowsHello:
                 except HelloError:  # property name before Windows 10 1903
                     self._set(hk, "NgcCacheTypeProperty",
                               struct.pack("<I", NGC_CACHE_TYPE_AUTH_MANDATORY))
-                self._set_ui(hk, prompt)
-                with _PromptLock():
-                    _check(self._nc.NCryptFinalizeKey(hk, 0), "NCryptFinalizeKey")
+                with self._dialog_owner() as win:
+                    self._set_prompt(hk, prompt, win.hwnd)
+                    with _PromptLock():
+                        _check(self._nc.NCryptFinalizeKey(hk, 0), "NCryptFinalizeKey")
             finally:
                 self._nc.NCryptFreeObject(hk)
         finally:
@@ -298,9 +308,10 @@ class WindowsHello:
                     if session_locked():
                         raise SessionLocked()
                     # Window handle taken after the wait: by then a different window may be in front.
-                    self._set_ui(hk, prompt)
-                    supervisor.report(supervisor.PROMPTING)  # the deadline starts now
-                    return self._crypt(self._nc.NCryptDecrypt, hk, data, "NCryptDecrypt")
+                    with self._dialog_owner() as win:
+                        self._set_prompt(hk, prompt, win.hwnd)
+                        supervisor.report(supervisor.PROMPTING)  # the deadline starts now
+                        return self._crypt(self._nc.NCryptDecrypt, hk, data, "NCryptDecrypt")
             finally:
                 self._nc.NCryptFreeObject(hk)
         finally:

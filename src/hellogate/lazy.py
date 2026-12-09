@@ -27,8 +27,9 @@ from then on every line is passed through unchanged in both directions.
 
 The cache holds what the server said about itself (capabilities,
 instructions, tool schemas), never a secret. It is keyed by a fingerprint of
-the command, the executable and the non-secret environment, so a reinstall or
-a changed DISABLED_TOOLS starts from scratch. After unlocking, hellogate asks
+the command, the executable, the non-secret environment and a cache format
+number, so a reinstall or a changed DISABLED_TOOLS starts from scratch, but a
+hellogate update does not. After unlocking, hellogate asks
 the real server for every list it served from the cache; if one differs, the
 cache is rewritten and the client is told through the matching list_changed
 notification (on its subscription, for modern clients).
@@ -56,8 +57,12 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from . import __version__
 from .errors import HellogateError
+
+# Part of the cache fingerprint instead of the hellogate version, so an update
+# keeps every cache. Raise it when the cache layout changes, or when the way
+# hellogate answers from the cache changes.
+CACHE_FORMAT = 1
 
 LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
 DISCOVER = "server/discover"
@@ -91,7 +96,7 @@ def fingerprint(argv: list[str], env: dict[str, str]) -> str:
         stamp = [st.st_size, st.st_mtime_ns]
     except OSError:
         stamp = None
-    blob = json.dumps({"hellogate": __version__, "argv": argv, "exe": stamp,
+    blob = json.dumps({"format": CACHE_FORMAT, "argv": argv, "exe": stamp,
                        "env": sorted(env.items())}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
